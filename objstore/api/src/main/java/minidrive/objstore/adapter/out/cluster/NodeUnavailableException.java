@@ -9,14 +9,29 @@ import java.util.List;
 class NodeUnavailableException extends RuntimeException {
 
     private final List<String> failedNodes;
+    private final int status;
 
     NodeUnavailableException(String message, Throwable cause) {
         this(message, cause, List.of());
     }
 
     NodeUnavailableException(String message, Throwable cause, List<String> failedNodes) {
+        this(message, cause, failedNodes, 0);
+    }
+
+    /** status: 노드가 HTTP 로 답한 실패 상태(닿기는 했다). 닿지 못했으면 0. */
+    NodeUnavailableException(String message, int status) {
+        this(message, null, List.of(), status);
+    }
+
+    private NodeUnavailableException(String message, Throwable cause, List<String> failedNodes, int status) {
         super(message, cause);
         this.failedNodes = List.copyOf(failedNodes);
+        this.status = status;
+    }
+
+    int status() {
+        return status;
     }
 
     List<String> failedNodes() {

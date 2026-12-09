@@ -215,6 +215,30 @@ class ClusterBlobStoreTest {
     }
 
     @Test
+    void 소거_코드_코디네이터가_조각을_모을_수_없다고_답하면_다른_구성원에_묻지_않는다() {
+        ClusterMap ecMap = new ClusterMap(List.of(new GroupView(7, "ec", true, List.of(
+                member("p", "in_sync", true), member("q", "in_sync", true), member("r", "in_sync", true),
+                member("s", "in_sync", true), member("t", "in_sync", true), member("u", "in_sync", true)))));
+        PlacementClient ecPlacement = new PlacementClient(null) {
+            @Override
+            ClusterMap fetchMap() {
+                return ecMap;
+            }
+        };
+        DataNodeClient cannotGather = new DataNodeClient(null) {
+            @Override
+            InputStream open(String node, Segment segment, Optional<ClusterMap.ShardRoute> shards) {
+                readFrom.add(node);
+                throw new NodeUnavailableException(node + ": 조각을 모을 수 없다", 503);
+            }
+        };
+        ClusterBlobStore ecStore = new ClusterBlobStore(ecPlacement,
+                new ClusterMapCache(ecPlacement, Duration.ofSeconds(5), Clock.systemUTC()), cannotGather);
+        assertThatThrownBy(() -> ecStore.open(segmentIn(7))).isInstanceOf(ObjstoreException.class);
+        assertThat(readFrom).containsExactly("http://p");
+    }
+
+    @Test
     void 쓸_그룹이_있으면_가용() {
         assertThat(store.isAvailable()).isTrue();
     }

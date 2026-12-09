@@ -103,7 +103,7 @@ class DataNodeClient {
                         int status = response.getStatusCode().value();
                         if (status != 200 && status != 206) {
                             response.close();
-                            throw new NodeUnavailableException(node + ": blob " + segment.blobId() + " 읽기 " + status, null);
+                            throw new NodeUnavailableException(node + ": blob " + segment.blobId() + " 읽기 " + status, status);
                         }
                         return response.getBody();
                     }, false);

@@ -60,8 +60,13 @@ class ClusterBlobStore implements BlobStore {
             try {
                 return nodes.open(member.url(), segment, group.shardRoute());
             } catch (NodeUnavailableException e) {
-                log.warn("구성원 {} 에서 읽지 못해 다음 구성원으로 넘어간다: {}", member.nodeId(), e.getMessage());
                 last = e;
+                if (group.erasure() && e.status() == 503) {
+                    // 닿는 코디네이터가 조각을 모을 수 없다고 답했다 — 다른 구성원도 같은 조각들을 보므로 더 물어봐야 소용없다
+                    log.warn("소거 코드 그룹 {} 의 조각을 모을 수 없다: {}", group.id(), e.getMessage());
+                    break;
+                }
+                log.warn("구성원 {} 에서 읽지 못해 다음 구성원으로 넘어간다: {}", member.nodeId(), e.getMessage());
             }
         }
         map.refresh();
