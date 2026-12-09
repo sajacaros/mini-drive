@@ -15,7 +15,16 @@ record ClusterMap(List<GroupView> groups) {
         groups = groups == null ? List.of() : List.copyOf(groups);
     }
 
-    record GroupView(int id, boolean writable, List<MemberView> members) {
+    record GroupView(int id, String scheme, boolean writable, List<MemberView> members) {
+
+        boolean erasure() {
+            return "ec".equals(scheme);
+        }
+
+        /** 소거 코드 그룹이면 구성원 주소(조각 순서 — 내려간·채우는 중인 구성원도 자리를 지킨다). */
+        Optional<List<String>> shardUrls() {
+            return erasure() ? Optional.of(members.stream().map(MemberView::url).toList()) : Optional.empty();
+        }
 
         /**
          * 읽을 수 있는 구성원: 동기화된 것만, 살아 있는 것을 먼저(주 노드 순서 유지). 다운으로 보이는 구성원도

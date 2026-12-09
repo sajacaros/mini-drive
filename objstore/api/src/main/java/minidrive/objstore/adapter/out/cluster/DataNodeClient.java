@@ -4,6 +4,7 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import java.io.InputStream;
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import minidrive.objstore.domain.object.BlobId;
 import minidrive.objstore.domain.object.Segment;
@@ -15,6 +16,8 @@ import org.springframework.web.client.RestClientException;
 class DataNodeClient {
 
     static final String REPLICAS_HEADER = "X-Objstore-Replicas";
+    /** 소거 코드 그룹의 구성원 주소(조각 순서). 쓰기면 주 노드가 조각을 흩고, 읽기면 받은 노드가 조각을 모은다. */
+    static final String SHARDS_HEADER = "X-Objstore-Shards";
 
     private final RestClient client;
 
@@ -39,12 +42,20 @@ class DataNodeClient {
      * 주 노드에 쓰고 부 노드 복제까지 끝나야 돌아온다. 실패하면 닿지 못한 노드를 예외에 싣는다 —
      * 주 노드에 연결조차 못 했으면 주 노드, 복제가 실패했으면(502) 주 노드가 알려 준 부 노드.
      */
-    BlobId putPrimary(String primary, int group, List<String> replicas, InputStream content, long length) {
+    BlobId putPrimary(PlacementClient.Assignment target, InputStream content, long length) {
+        String primary = target.primary();
+        int group = target.group();
         PutResponse response;
         try {
             response = client.put()
                     .uri(primary + "/blobs?group={group}", group)
-                    .header(REPLICAS_HEADER, String.join(",", replicas))
+                    .headers(headers -> {
+                        if (target.erasure()) {
+                            headers.set(SHARDS_HEADER, String.join(",", target.members()));
+                        } else {
+                            headers.set(REPLICAS_HEADER, String.join(",", target.replicas()));
+                        }
+                    })
                     .contentType(MediaType.APPLICATION_OCTET_STREAM)
                     .contentLength(length)
                     .body(out -> content.transferTo(out))
@@ -71,12 +82,14 @@ class DataNodeClient {
         return new BlobId(group, UUID.fromString(response.blobId()));
     }
 
-    InputStream open(String node, Segment segment) {
+    /** @param shards 소거 코드 그룹이면 구성원 주소(조각 순서). 받은 노드가 조각을 모아(필요하면 복원해) 준다. */
+    InputStream open(String node, Segment segment, Optional<List<String>> shards) {
         long last = segment.offset() + segment.length() - 1;
         try {
             return client.get()
                     .uri(node + "/blobs/{id}", segment.blobId().toString())
                     .header("Range", "bytes=%d-%d".formatted(segment.offset(), last))
+                    .headers(headers -> shards.ifPresent(urls -> headers.set(SHARDS_HEADER, String.join(",", urls))))
                     .exchange((request, response) -> {
                         int status = response.getStatusCode().value();
                         if (status != 200 && status != 206) {
