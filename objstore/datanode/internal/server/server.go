@@ -1,9 +1,12 @@
 // Package server 는 데이터 노드의 내부 HTTP API 다(spec/objstore-design.md 2.1절).
 //
-// 데이터 노드는 객체·버킷을 모르고 blob 만 안다. 호출자는 API 서비스 하나뿐이다.
+// 데이터 노드는 객체·버킷을 모르고 blob 만 안다. 호출자는 API 서비스와 다른 데이터 노드(복제·복구)다.
+// blob 은 복제 그룹에 속한다(?group=, 없으면 1 — 단일 노드 시절과 같은 그룹, spec 10.2절).
 //
-//	PUT    /blobs        본문 저장 → 201 {"blob_id","size","crc32c"}
-//	GET    /blobs        살아 있는 blob 목록(id 순, ?after=&created_before=unix밀리초&limit=) — 쓰레기 수집용
+//	PUT    /blobs        주 노드로서 저장 → 201 {"blob_id","group","size","crc32c"}
+//	                     X-Objstore-Replicas 가 있으면 그 부 노드들에 같은 id 로 복제한 뒤 응답한다
+//	PUT    /blobs/{id}   부 노드로서 사본 저장(X-Blob-Crc32c 와 대조). 같은 사본이 있으면 그대로 201
+//	GET    /blobs        그룹의 살아 있는 blob 목록(id 순, ?group=&after=&created_before=unix밀리초&limit=)
 //	GET    /blobs/{id}   200 또는 206(Range). 없으면 404
 //	HEAD   /blobs/{id}   GET 과 같은 헤더
 //	DELETE /blobs/{id}   삭제 표시. 없어도 204
@@ -31,17 +34,19 @@ import (
 const TokenHeader = "X-Objstore-Token"
 
 type Server struct {
-	store *store.Store
-	token string
-	log   *slog.Logger
+	store      *store.Store
+	token      string
+	log        *slog.Logger
+	replicator *Replicator
 }
 
 // New 는 핸들러를 만든다. token 이 비어 있으면 인증을 하지 않는다(테스트용).
 func New(st *store.Store, token string, log *slog.Logger) http.Handler {
-	s := &Server{store: st, token: token, log: log}
+	s := &Server{store: st, token: token, log: log, replicator: NewReplicator(token)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", s.health)
 	mux.HandleFunc("PUT /blobs", s.auth(s.put))
+	mux.HandleFunc("PUT /blobs/{id}", s.auth(s.putReplica))
 	mux.HandleFunc("GET /blobs", s.auth(s.list))
 	mux.HandleFunc("POST /compact", s.auth(s.compact))
 	mux.HandleFunc("GET /stats", s.auth(s.stats))
@@ -79,32 +84,112 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 
 type putResponse struct {
 	BlobID string `json:"blob_id"`
+	Group  uint32 `json:"group"`
 	Size   int64  `json:"size"`
 	CRC32C uint32 `json:"crc32c"`
 }
 
-func (s *Server) put(w http.ResponseWriter, r *http.Request) {
-	// 길이를 모르는 본문(chunked)은 받지 않는다 — 크기를 알아야 볼륨 자리를 정하고 짧은 본문을 잡는다.
+// parseGroup 은 ?group= 을 읽는다. 없으면 1(단일 노드 시절 그룹).
+func parseGroup(r *http.Request) (uint32, error) {
+	v := r.URL.Query().Get("group")
+	if v == "" {
+		return 1, nil
+	}
+	g, err := strconv.ParseUint(v, 10, 32)
+	if err != nil || g == 0 {
+		return 0, fmt.Errorf("group 은 1 이상의 정수다")
+	}
+	return uint32(g), nil
+}
+
+// requireLength 는 길이를 모르는 본문(chunked)을 거절한다 — 크기를 알아야 볼륨 자리를 정하고 짧은 본문을 잡는다.
+func requireLength(w http.ResponseWriter, r *http.Request) bool {
 	if r.ContentLength < 0 {
 		writeError(w, http.StatusLengthRequired, "Content-Length 가 필요하다")
-		return
+		return false
 	}
-	info, err := s.store.Put(r.Body, r.ContentLength)
-	switch {
-	case errors.Is(err, store.ErrTooLarge):
-		writeError(w, http.StatusRequestEntityTooLarge, err.Error())
-		return
-	case errors.Is(err, store.ErrShortBody):
+	return true
+}
+
+func (s *Server) put(w http.ResponseWriter, r *http.Request) {
+	group, err := parseGroup(r)
+	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
-	case err != nil:
-		s.log.Error("blob 저장 실패", "err", err)
-		writeError(w, http.StatusInternalServerError, "저장 실패")
+	}
+	if !requireLength(w, r) {
 		return
 	}
+	info, err := s.store.Put(group, r.Body, r.ContentLength)
+	if !s.storeOK(w, err) {
+		return
+	}
+	if replicas := parseReplicas(r.Header.Get(ReplicasHeader)); len(replicas) > 0 {
+		if failed, err := s.replicator.replicateAll(r.Context(), s.store, info, replicas); err != nil {
+			s.store.Delete(info.ID)
+			s.log.Error("복제 실패 — 주 사본을 지웠다", "blob", info.ID.String(), "err", err)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadGateway)
+			json.NewEncoder(w).Encode(map[string]any{"error": "복제 실패: " + err.Error(), "failed_replicas": failed})
+			return
+		}
+	}
+	writeCreated(w, info)
+}
+
+func (s *Server) putReplica(w http.ResponseWriter, r *http.Request) {
+	id, err := store.ParseBlobID(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "blob id 형식이 올바르지 않다")
+		return
+	}
+	group, err := parseGroup(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !requireLength(w, r) {
+		return
+	}
+	var expected *uint32
+	if v := r.Header.Get(CRCHeader); v != "" {
+		crc, err := strconv.ParseUint(v, 10, 32)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, CRCHeader+" 형식이 올바르지 않다")
+			return
+		}
+		c := uint32(crc)
+		expected = &c
+	}
+	info, err := s.store.PutWithID(group, id, r.Body, r.ContentLength, expected)
+	if !s.storeOK(w, err) {
+		return
+	}
+	writeCreated(w, info)
+}
+
+// storeOK 는 저장 오류를 HTTP 상태로 바꾼다. 오류가 없으면 true.
+func (s *Server) storeOK(w http.ResponseWriter, err error) bool {
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, store.ErrTooLarge):
+		writeError(w, http.StatusRequestEntityTooLarge, err.Error())
+	case errors.Is(err, store.ErrShortBody), errors.Is(err, store.ErrChecksumMismatch):
+		writeError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, store.ErrConflict):
+		writeError(w, http.StatusConflict, err.Error())
+	default:
+		s.log.Error("blob 저장 실패", "err", err)
+		writeError(w, http.StatusInternalServerError, "저장 실패")
+	}
+	return false
+}
+
+func writeCreated(w http.ResponseWriter, info store.BlobInfo) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(putResponse{BlobID: info.ID.String(), Size: info.Size, CRC32C: info.CRC32C})
+	json.NewEncoder(w).Encode(putResponse{BlobID: info.ID.String(), Group: info.Group, Size: info.Size, CRC32C: info.CRC32C})
 }
 
 func (s *Server) lookup(w http.ResponseWriter, r *http.Request) (*store.Blob, bool) {
@@ -178,6 +263,7 @@ func (s *Server) get(w http.ResponseWriter, r *http.Request) {
 type listedBlob struct {
 	BlobID    string `json:"blob_id"`
 	Size      int64  `json:"size"`
+	CRC32C    uint32 `json:"crc32c"`
 	CreatedAt int64  `json:"created_at"`
 }
 
@@ -187,6 +273,11 @@ type listResponse struct {
 
 func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	group, err := parseGroup(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	limit, err := strconv.Atoi(q.Get("limit"))
 	if err != nil || limit <= 0 || limit > 1000 {
 		limit = 1000
@@ -200,7 +291,7 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 		}
 		createdBefore = time.UnixMilli(ms)
 	}
-	blobs, err := s.store.List(q.Get("after"), createdBefore, limit)
+	blobs, err := s.store.List(group, q.Get("after"), createdBefore, limit)
 	if err != nil {
 		s.log.Error("blob 목록 실패", "err", err)
 		writeError(w, http.StatusInternalServerError, "목록 실패")
@@ -208,7 +299,8 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 	}
 	out := listResponse{Blobs: make([]listedBlob, 0, len(blobs))}
 	for _, b := range blobs {
-		out.Blobs = append(out.Blobs, listedBlob{BlobID: b.ID.String(), Size: b.Size, CreatedAt: b.CreatedAt.UnixMilli()})
+		out.Blobs = append(out.Blobs, listedBlob{BlobID: b.ID.String(), Size: b.Size, CRC32C: b.CRC32C,
+			CreatedAt: b.CreatedAt.UnixMilli()})
 	}
 	writeJSON(w, out)
 }

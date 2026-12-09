@@ -46,8 +46,8 @@ func readAll(t *testing.T, s *Store, id BlobID) []byte {
 
 func TestNeedleSizeAligned(t *testing.T) {
 	for _, n := range []int64{0, 1, 3, 4, 5, 8, 1000, 1 << 20} {
-		got := needleSize(n)
-		if got%needleAlign != 0 || got < needleHeaderSize+n+needleFooterSize || got >= needleHeaderSize+n+needleFooterSize+needleAlign {
+		got := needleSize(formatV2, n)
+		if got%needleAlign != 0 || got < headerSize(formatV2)+n+needleFooterSize || got >= headerSize(formatV2)+n+needleFooterSize+needleAlign {
 			t.Errorf("needleSize(%d)=%d", n, got)
 		}
 	}
@@ -69,7 +69,7 @@ func TestPutGetRangeDelete(t *testing.T) {
 	// 메모리 스풀·파일 스풀 양쪽과 빈 blob
 	for _, size := range []int{0, 1, 4096, 9 << 20} {
 		data := randBytes(t, size)
-		info, err := s.Put(bytes.NewReader(data), int64(size))
+		info, err := s.Put(1, bytes.NewReader(data), int64(size))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -101,12 +101,12 @@ func TestPutGetRangeDelete(t *testing.T) {
 func TestShortBodyRejected(t *testing.T) {
 	s := openT(t, t.TempDir(), Options{MemSpool: 16})
 	for _, size := range []int64{10, 100} { // 메모리·파일 스풀
-		_, err := s.Put(bytes.NewReader(make([]byte, size-1)), size)
+		_, err := s.Put(1, bytes.NewReader(make([]byte, size-1)), size)
 		if !errors.Is(err, ErrShortBody) {
 			t.Fatalf("size %d: %v", size, err)
 		}
 	}
-	if _, err := s.Put(bytes.NewReader(nil), 1<<40); !errors.Is(err, ErrTooLarge) {
+	if _, err := s.Put(1, bytes.NewReader(nil), 1<<40); !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("too large: %v", err)
 	}
 }
@@ -120,7 +120,7 @@ func TestVolumeRolloverAndReopen(t *testing.T) {
 	want := map[BlobID][]byte{}
 	for i := 0; i < 20; i++ {
 		data := randBytes(t, 1000)
-		info, err := s.Put(bytes.NewReader(data), 1000)
+		info, err := s.Put(1, bytes.NewReader(data), 1000)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -128,7 +128,7 @@ func TestVolumeRolloverAndReopen(t *testing.T) {
 	}
 	// 볼륨보다 큰 blob 도 혼자 한 볼륨을 차지하며 들어간다
 	big := randBytes(t, 10000)
-	info, err := s.Put(bytes.NewReader(big), int64(len(big)))
+	info, err := s.Put(1, bytes.NewReader(big), int64(len(big)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +159,7 @@ func TestConcurrentPuts(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			data := randBytes(t, 1000+i*997)
-			info, err := s.Put(bytes.NewReader(data), int64(len(data)))
+			info, err := s.Put(1, bytes.NewReader(data), int64(len(data)))
 			if err != nil {
 				errs <- err
 				return
@@ -186,7 +186,7 @@ func TestTailTruncatedOnOpen(t *testing.T) {
 	dir := t.TempDir()
 	s, _, _ := Open(dir, Options{})
 	data := randBytes(t, 500)
-	info, _ := s.Put(bytes.NewReader(data), 500)
+	info, _ := s.Put(1, bytes.NewReader(data), 500)
 	s.Close()
 
 	f, _ := os.OpenFile(volumePath(dir, 1), os.O_WRONLY|os.O_APPEND, 0)
@@ -205,7 +205,7 @@ func TestTailTruncatedOnOpen(t *testing.T) {
 		t.Fatal("기존 blob 이 상했다")
 	}
 	more := randBytes(t, 100)
-	info2, err := s2.Put(bytes.NewReader(more), 100)
+	info2, err := s2.Put(1, bytes.NewReader(more), 100)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,10 +218,10 @@ func TestChecksumDetectsCorruption(t *testing.T) {
 	dir := t.TempDir()
 	s := openT(t, dir, Options{})
 	data := randBytes(t, 1000)
-	info, _ := s.Put(bytes.NewReader(data), 1000)
+	info, _ := s.Put(1, bytes.NewReader(data), 1000)
 
 	f, _ := os.OpenFile(volumePath(dir, 1), os.O_WRONLY, 0)
-	f.WriteAt([]byte{data[500] ^ 0xff}, needleHeaderSize+500)
+	f.WriteAt([]byte{data[500] ^ 0xff}, headerSize(formatV2)+500)
 	f.Close()
 
 	b, _ := s.Get(info.ID)
@@ -236,7 +236,7 @@ func TestRebuildIndex(t *testing.T) {
 	want := map[BlobID][]byte{}
 	for i := 0; i < 12; i++ {
 		data := randBytes(t, 700+i)
-		info, _ := s.Put(bytes.NewReader(data), int64(len(data)))
+		info, _ := s.Put(1, bytes.NewReader(data), int64(len(data)))
 		want[info.ID] = data
 	}
 	s.Close()
@@ -262,7 +262,7 @@ func TestRebuildIndex(t *testing.T) {
 		}
 	}
 	// 재구성 뒤에도 이어 쓸 수 있다
-	if _, err := s2.Put(bytes.NewReader([]byte("after")), 5); err != nil {
+	if _, err := s2.Put(1, bytes.NewReader([]byte("after")), 5); err != nil {
 		t.Fatal(err)
 	}
 }

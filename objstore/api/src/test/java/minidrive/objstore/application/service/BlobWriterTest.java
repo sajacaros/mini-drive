@@ -51,6 +51,20 @@ class BlobWriterTest {
     }
 
     @Test
+    void 저장소가_본문을_다_읽기_전에_실패하면_저장소_탓으로_남긴다() {
+        BlobWriter failing = new BlobWriter(new InMemoryBlobStore() {
+            @Override
+            public minidrive.objstore.domain.object.BlobId put(java.io.InputStream content, long length) {
+                throw new ObjstoreException(ErrorType.STORAGE_UNAVAILABLE, "노드에 연결할 수 없다");
+            }
+        });
+        assertThatThrownBy(() -> failing.write(body(data, 5, Optional.empty(), Optional.empty())))
+                .isInstanceOfSatisfying(ObjstoreException.class,
+                        e -> assertThat(e.type()).as("503 이어야 클라이언트가 다시 시도한다")
+                                .isEqualTo(ErrorType.STORAGE_UNAVAILABLE));
+    }
+
+    @Test
     void 상한을_넘으면_받기_전에_거절한다() {
         assertRejected(body(data, BlobWriter.MAX_BLOB_SIZE + 1, Optional.empty(), Optional.empty()), ErrorType.ENTITY_TOO_LARGE);
     }

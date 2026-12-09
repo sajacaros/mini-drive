@@ -13,7 +13,10 @@
 //	DATANODE_COMPACT_MIN_GARBAGE   이 비율 이상 쓰레기인 봉인 볼륨만 압축(기본 0.5)
 //	DATANODE_SCRUB_INTERVAL        스크럽 주기(기본 24h, 0 이면 끔)
 //	DATANODE_SCRUB_RATE_MB         스크럽 읽기 속도 상한(MiB/s, 기본 50)
-//	DATANODE_TOKEN       API 서비스와 공유하는 토큰. 비어 있으면 기동하지 않는다
+//	DATANODE_PLACEMENT_URL         배치 서비스 주소. 비면 하트비트를 보내지 않는다(단일 노드)
+//	DATANODE_ID / DATANODE_ZONE    배치 서비스에 알리는 노드 id(재기동해도 같아야 한다)·장애 도메인
+//	DATANODE_PUBLIC_URL            다른 노드·API 가 이 노드에 닿는 주소
+//	DATANODE_TOKEN       클러스터 공유 토큰(API·다른 노드·배치 서비스). 비어 있으면 기동하지 않는다
 //	                     (DATANODE_INSECURE_NO_TOKEN=1 이면 인증 없이 기동 — 로컬 실험용)
 package main
 
@@ -29,6 +32,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sajacaros/mini-drive/objstore/datanode/internal/cluster"
 	"github.com/sajacaros/mini-drive/objstore/datanode/internal/server"
 	"github.com/sajacaros/mini-drive/objstore/datanode/internal/store"
 )
@@ -103,6 +107,9 @@ func serve(log *slog.Logger, dir string) error {
 		return err
 	}
 	if err := startScrubbing(ctx, log, st); err != nil {
+		return err
+	}
+	if err := startHeartbeat(ctx, log, st, dir, token); err != nil {
 		return err
 	}
 	errc := make(chan error, 1)
@@ -204,5 +211,27 @@ func startScrubbing(ctx context.Context, log *slog.Logger, st *store.Store) erro
 			}
 		}
 	}()
+	return nil
+}
+
+// startHeartbeat 는 배치 서비스에 하트비트를 보낸다(spec/objstore-design.md 10.4절).
+func startHeartbeat(ctx context.Context, log *slog.Logger, st *store.Store, dir, token string) error {
+	placement := os.Getenv("DATANODE_PLACEMENT_URL")
+	if placement == "" {
+		log.Info("배치 서비스 없음 — 단일 노드로 동작")
+		return nil
+	}
+	identity := cluster.Identity{ID: os.Getenv("DATANODE_ID"), URL: os.Getenv("DATANODE_PUBLIC_URL"),
+		Zone: env("DATANODE_ZONE", "default")}
+	if identity.ID == "" || identity.URL == "" {
+		return errors.New("배치 서비스를 쓰려면 DATANODE_ID·DATANODE_PUBLIC_URL 이 필요하다")
+	}
+	interval, err := time.ParseDuration(env("DATANODE_HEARTBEAT_INTERVAL", "5s"))
+	if err != nil {
+		return fmt.Errorf("DATANODE_HEARTBEAT_INTERVAL: %w", err)
+	}
+	reporter := cluster.NewReporter(identity, placement, token, dir, st, log, nil)
+	go reporter.Run(ctx, interval)
+	log.Info("하트비트 시작", "placement", placement, "id", identity.ID, "zone", identity.Zone)
 	return nil
 }

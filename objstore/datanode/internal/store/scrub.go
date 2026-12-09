@@ -89,18 +89,18 @@ func (s *Store) verifyNeedle(id BlobID) (int64, bool, error) {
 	}
 	defer b.Close()
 	f := b.volume.f
-	needleStart := b.start - needleHeaderSize
+	needleStart := b.start - headerSize(b.format)
 
-	header := make([]byte, needleHeaderSize)
+	header := make([]byte, headerSize(b.format))
 	if ok, err := readFull(f, header, needleStart); !ok || err != nil {
 		return b.Size, ok, err
 	}
-	headerID, length, err := decodeHeader(header)
-	if err != nil || headerID != id || length != b.Size {
+	h, err := decodeHeader(header)
+	if err != nil || h.format != b.format || h.id != id || h.length != b.Size || h.group != b.Group {
 		return b.Size, false, nil
 	}
-	h := crc32.New(crcTable)
-	n, err := io.Copy(h, b.Range(0, b.Size))
+	sum := crc32.New(crcTable)
+	n, err := io.Copy(sum, b.Range(0, b.Size))
 	if err != nil {
 		return b.Size, false, fmt.Errorf("blob %s 읽기: %w", id, err)
 	}
@@ -112,7 +112,7 @@ func (s *Store) verifyNeedle(id BlobID) (int64, bool, error) {
 		return b.Size, ok, err
 	}
 	stored := binary.BigEndian.Uint32(footer)
-	return b.Size, stored == b.CRC32C && h.Sum32() == b.CRC32C, nil
+	return b.Size, stored == b.CRC32C && sum.Sum32() == b.CRC32C, nil
 }
 
 // readFull 은 off 에서 len(buf) 를 읽는다. 파일이 짧으면 손상(false), 그 밖의 I/O 오류는 그대로 올린다 —

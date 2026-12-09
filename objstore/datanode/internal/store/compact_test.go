@@ -17,7 +17,7 @@ func putMany(t *testing.T, s *Store, n int) ([]BlobID, map[BlobID][]byte) {
 	data := map[BlobID][]byte{}
 	for i := 0; i < n; i++ {
 		b := randBytes(t, 1000)
-		info, err := s.Put(bytes.NewReader(b), int64(len(b)))
+		info, err := s.Put(1, bytes.NewReader(b), int64(len(b)))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -32,16 +32,16 @@ func TestListPaginatesAndSkipsDeletedAndFresh(t *testing.T) {
 	ids, _ := putMany(t, s, 5)
 	s.Delete(ids[0])
 
-	all, err := s.List("", time.Now().Add(time.Second), 1000)
+	all, err := s.List(1, "", time.Now().Add(time.Second), 1000)
 	if err != nil || len(all) != 4 {
 		t.Fatalf("삭제 제외 목록 %d, %v", len(all), err)
 	}
-	first, _ := s.List("", time.Now().Add(time.Second), 2)
-	rest, _ := s.List(first[1].ID.String(), time.Now().Add(time.Second), 1000)
+	first, _ := s.List(1, "", time.Now().Add(time.Second), 2)
+	rest, _ := s.List(1, first[1].ID.String(), time.Now().Add(time.Second), 1000)
 	if len(first) != 2 || len(rest) != 2 || rest[0].ID.String() <= first[1].ID.String() {
 		t.Fatalf("페이지: %d + %d", len(first), len(rest))
 	}
-	if fresh, _ := s.List("", time.Now().Add(-time.Hour), 1000); len(fresh) != 0 {
+	if fresh, _ := s.List(1, "", time.Now().Add(-time.Hour), 1000); len(fresh) != 0 {
 		t.Fatalf("created_before 이후 blob 이 나왔다: %d", len(fresh))
 	}
 }
@@ -145,7 +145,7 @@ func TestCompactConcurrentWithPutsAndReads(t *testing.T) {
 			defer wg.Done()
 			for i := 0; i < 10; i++ {
 				b := randBytes(t, 700)
-				info, err := s.Put(bytes.NewReader(b), 700)
+				info, err := s.Put(1, bytes.NewReader(b), 700)
 				if err != nil {
 					errs <- err
 					return

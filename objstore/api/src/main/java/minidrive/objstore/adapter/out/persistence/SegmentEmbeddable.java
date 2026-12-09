@@ -11,6 +11,9 @@ import minidrive.objstore.domain.object.Segments;
 @Embeddable
 class SegmentEmbeddable {
 
+    @Column(name = "group_id", nullable = false)
+    private int groupId;
+
     @Column(name = "blob_id", nullable = false)
     private UUID blobId;
 
@@ -23,7 +26,8 @@ class SegmentEmbeddable {
     protected SegmentEmbeddable() {
     }
 
-    private SegmentEmbeddable(UUID blobId, long blobOffset, long length) {
+    private SegmentEmbeddable(int groupId, UUID blobId, long blobOffset, long length) {
+        this.groupId = groupId;
         this.blobId = blobId;
         this.blobOffset = blobOffset;
         this.length = length;
@@ -31,13 +35,13 @@ class SegmentEmbeddable {
 
     static List<SegmentEmbeddable> from(Segments segments) {
         return segments.items().stream()
-                .map(s -> new SegmentEmbeddable(s.blobId().value(), s.offset(), s.length()))
+                .map(s -> new SegmentEmbeddable(s.blobId().group(), s.blobId().value(), s.offset(), s.length()))
                 .toList();
     }
 
     static Segments toDomain(List<SegmentEmbeddable> rows) {
         return new Segments(rows.stream()
-                .map(r -> new Segment(new BlobId(r.blobId), r.blobOffset, r.length))
+                .map(r -> new Segment(new BlobId(r.groupId, r.blobId), r.blobOffset, r.length))
                 .toList());
     }
 }
