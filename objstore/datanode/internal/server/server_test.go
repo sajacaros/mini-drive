@@ -136,3 +136,42 @@ func TestAuthAndValidation(t *testing.T) {
 		t.Fatalf("잘못된 id %d", res.StatusCode)
 	}
 }
+
+func TestListCompactStats(t *testing.T) {
+	ts := newServer(t)
+	var ids []string
+	for i := 0; i < 3; i++ {
+		res := do(t, "PUT", ts.URL+"/blobs", []byte("blob-data"), nil)
+		var pr putResponse
+		json.NewDecoder(res.Body).Decode(&pr)
+		ids = append(ids, pr.BlobID)
+	}
+	do(t, "DELETE", ts.URL+"/blobs/"+ids[0], nil, nil)
+
+	var listed listResponse
+	json.NewDecoder(do(t, "GET", ts.URL+"/blobs?limit=10", nil, nil).Body).Decode(&listed)
+	if len(listed.Blobs) != 2 {
+		t.Fatalf("목록 %d", len(listed.Blobs))
+	}
+	var paged listResponse
+	json.NewDecoder(do(t, "GET", ts.URL+"/blobs?after="+listed.Blobs[0].BlobID, nil, nil).Body).Decode(&paged)
+	if len(paged.Blobs) != 1 || paged.Blobs[0].BlobID != listed.Blobs[1].BlobID {
+		t.Fatalf("after 페이지 %+v", paged)
+	}
+	if res := do(t, "GET", ts.URL+"/blobs?created_before=0", nil, nil); res.StatusCode != 200 {
+		t.Fatalf("created_before %d", res.StatusCode)
+	}
+
+	res := do(t, "POST", ts.URL+"/compact?min_garbage_ratio=0", nil, nil)
+	if res.StatusCode != 200 {
+		t.Fatalf("compact %d", res.StatusCode)
+	}
+	if res := do(t, "POST", ts.URL+"/compact?min_garbage_ratio=2", nil, nil); res.StatusCode != 400 {
+		t.Fatalf("잘못된 비율 %d", res.StatusCode)
+	}
+	var st map[string]any
+	json.NewDecoder(do(t, "GET", ts.URL+"/stats", nil, nil).Body).Decode(&st)
+	if st["live_blobs"].(float64) != 2 {
+		t.Fatalf("stats %+v", st)
+	}
+}

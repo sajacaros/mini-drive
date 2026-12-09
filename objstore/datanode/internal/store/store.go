@@ -76,9 +76,11 @@ type Store struct {
 	mu     sync.Mutex
 	active *activeVolume
 
-	// readers 는 볼륨별 읽기용 파일 핸들. ReadAt 은 동시 호출에 안전하다.
-	readersMu sync.RWMutex
-	readers   map[uint32]*os.File
+	// handles 는 볼륨별 읽기용 파일 핸들(참조 수 포함). ReadAt 은 동시 호출에 안전하다.
+	handles *volumeHandles
+
+	// compactMu 는 압축이 한 번에 하나만 돌게 한다(주기 실행과 수동 실행이 겹치지 않게).
+	compactMu sync.Mutex
 }
 
 func volumePath(dir string, id uint32) string {
@@ -137,7 +139,7 @@ func Open(dir string, opts Options) (*Store, OpenReport, error) {
 	if err != nil {
 		return nil, rep, err
 	}
-	s := &Store{dir: dir, opts: opts, db: db, readers: map[uint32]*os.File{}}
+	s := &Store{dir: dir, opts: opts, db: db, handles: newVolumeHandles(dir)}
 
 	var id uint32
 	var size int64
@@ -186,24 +188,47 @@ func Open(dir string, opts Options) (*Store, OpenReport, error) {
 		return nil, rep, fmt.Errorf("%w: 볼륨 %d 파일 %d < 매핑 %d", ErrCorrupt, id, st.Size(), size)
 	}
 	s.active = &activeVolume{id: id, f: f, size: size}
+	if err := s.removeOrphanVolumeFiles(); err != nil {
+		s.Close()
+		return nil, rep, err
+	}
 	return s, rep, nil
+}
+
+// removeOrphanVolumeFiles 는 매핑에 없는 볼륨 파일을 지운다. 압축이 볼륨 행을 지운 뒤 파일을 지우기
+// 전에 죽었을 때 남는다. 쓰기 볼륨보다 뒤의 번호는 건드리지 않는다(롤오버는 행을 먼저 만든다).
+func (s *Store) removeOrphanVolumeFiles() error {
+	ids, err := listVolumes(s.dir)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if id >= s.active.id {
+			continue
+		}
+		var exists int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM volumes WHERE volume_id = ?`, id).Scan(&exists); err != nil {
+			return err
+		}
+		if exists == 0 {
+			if err := removeIfExists(volumePath(s.dir, id)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // Close 는 모든 파일과 DB 를 닫는다.
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.readersMu.Lock()
-	defer s.readersMu.Unlock()
 	var errs []error
 	if s.active != nil {
 		errs = append(errs, s.active.f.Close())
 		s.active = nil
 	}
-	for id, f := range s.readers {
-		errs = append(errs, f.Close())
-		delete(s.readers, id)
-	}
+	errs = append(errs, s.handles.closeAll())
 	errs = append(errs, s.db.Close())
 	return errors.Join(errs...)
 }
@@ -353,58 +378,54 @@ func (s *Store) rollover() error {
 	return nil
 }
 
-func (s *Store) reader(volume uint32) (*os.File, error) {
-	s.readersMu.RLock()
-	f := s.readers[volume]
-	s.readersMu.RUnlock()
-	if f != nil {
-		return f, nil
-	}
-	s.readersMu.Lock()
-	defer s.readersMu.Unlock()
-	if f = s.readers[volume]; f != nil {
-		return f, nil
-	}
-	f, err := os.Open(volumePath(s.dir, volume))
-	if err != nil {
-		return nil, err
-	}
-	s.readers[volume] = f
-	return f, nil
-}
-
-// Blob 은 읽기용 핸들이다. 닫을 필요가 없다(파일 핸들은 Store 가 관리).
+// Blob 은 읽기용 핸들이다. 다 읽으면 Close 한다 — 그래야 압축이 은퇴시킨 볼륨 파일을 지울 수 있다.
 type Blob struct {
 	ID     BlobID
 	Size   int64
 	CRC32C uint32
-	f      *os.File
+	volume *volumeHandle
 	start  int64 // 볼륨 안 데이터 시작 위치
+	closed sync.Once
+	store  *Store
 }
 
 // Get 은 blob 을 찾는다. 없거나 삭제됐으면 ErrNotFound.
+//
+// 매핑을 읽은 직후 압축이 그 볼륨을 은퇴시킬 수 있다. 그러면 매핑을 다시 읽는다 — 은퇴는 새 위치를
+// 커밋한 뒤에 일어나므로 다시 읽으면 새 위치가 나온다.
 func (s *Store) Get(id BlobID) (*Blob, error) {
-	var vol uint32
-	var off, length int64
-	var crc uint32
-	err := s.db.QueryRow(`SELECT volume_id, offset, length, crc32c FROM blobs WHERE blob_id = ? AND deleted_at IS NULL`,
-		id.String()).Scan(&vol, &off, &length, &crc)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
+	for attempt := 0; attempt < 3; attempt++ {
+		var vol uint32
+		var off, length int64
+		var crc uint32
+		err := s.db.QueryRow(`SELECT volume_id, offset, length, crc32c FROM blobs WHERE blob_id = ? AND deleted_at IS NULL`,
+			id.String()).Scan(&vol, &off, &length, &crc)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+		h, err := s.handles.acquire(vol)
+		if errors.Is(err, errRetired) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		return &Blob{ID: id, Size: length, CRC32C: crc, volume: h, start: dataOffset(off), store: s}, nil
 	}
-	if err != nil {
-		return nil, err
-	}
-	f, err := s.reader(vol)
-	if err != nil {
-		return nil, err
-	}
-	return &Blob{ID: id, Size: length, CRC32C: crc, f: f, start: dataOffset(off)}, nil
+	return nil, fmt.Errorf("blob %s: 볼륨이 연달아 은퇴해 읽을 수 없다", id)
+}
+
+// Close 는 볼륨 참조를 돌려준다. 여러 번 불러도 된다.
+func (b *Blob) Close() {
+	b.closed.Do(func() { b.store.handles.release(b.volume) })
 }
 
 // Range 는 [start, end) 바이트를 읽는 Reader 다. 체크섬은 검증하지 않는다.
 func (b *Blob) Range(start, end int64) io.Reader {
-	return io.NewSectionReader(b.f, b.start+start, end-start)
+	return io.NewSectionReader(b.volume.f, b.start+start, end-start)
 }
 
 // Verified 는 blob 전체를 읽으면서 끝에서 체크섬을 검증한다. 맞지 않으면 마지막 Read 가 ErrChecksum.

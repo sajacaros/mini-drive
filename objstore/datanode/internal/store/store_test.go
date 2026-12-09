@@ -36,6 +36,7 @@ func readAll(t *testing.T, s *Store, id BlobID) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer b.Close()
 	data, err := io.ReadAll(b.Verified())
 	if err != nil {
 		t.Fatal(err)
