@@ -8,6 +8,7 @@
 
 - 목적은 두 가지다. 9장 설계를 직접 구현해 보며 배우는 것, 그리고 Mini Drive 의 `objectStorage`(현재 RustFS 1.0.6)를 실제로 대체하는 것.
 - **데이터 전제**: 원본은 OneDrive 에서 관리한다(사용자 합의). 그래서 Mini Drive 저장소의 데이터는 잃어도 되고, 별도 백업은 두지 않는다. Mini Drive 가 원본이 되는 시점이 오면 이 전제를 다시 검토한다.
+- **규모**: 1차 오픈 때 사용자 약 30명. 동시 업로드가 몇 건씩 겹치는 수준을 기준으로 잡는다.
 - **불변 조건 하나: S3 호환.** Mini Drive 백엔드(`backend/app/services/storage.py`, boto3)와 nginx `/_s3/` 는 고치지 않는다. compose 에서 이미지만 바꿔 끼우고, 언제든 RustFS 로 되돌릴 수 있어야 한다.
 
 ## 1. 구현 범위 — Mini Drive 가 실제로 쓰는 S3 API
@@ -46,13 +47,18 @@ RustFS 에서 겪은 함정은 우리 쪽에서 재현하지 않는다.
 ## 2. 구조 — 9장 그림 4 대응
 
 ```
-            ┌───────────────────────── objstore (컨테이너 1개, 1차) ─────────────────────────┐
- boto3 ───▶ │ API 계층         SigV4 검증 · S3 요청 해석 · XML 응답/오류                         │
- nginx ───▶ │   │                                                                            │
- (presign)  │   ├──▶ 메타데이터 저장소   meta.db (SQLite): 버킷 · 객체 · 멀티파트            │
-            │   └──▶ 데이터 저장소       volumes/*.dat (이어 쓰기) + data.db (object_mapping)  │
-            └────────────────────────────────────────────────────────────────────────────────┘
+            ┌──────────────────────── objstore (컨테이너 1개, 1차) ────────────────────────┐
+ boto3 ───▶ │ API 계층         SigV4 검증 · S3 요청 해석 · XML 응답/오류                       │
+ nginx ───▶ │   │                                                                          │
+ (presign)  │   ├──▶ 메타데이터 저장소 ──────────────▶ PostgreSQL `objstore` DB (기존 db 컨테이너)
+            │   └──▶ 데이터 저장소       volumes/*.dat (이어 쓰기) + data.db (SQLite, object_mapping)
+            └──────────────────────────────────────────────────────────────────────────────┘
 ```
+
+- **저장소를 둘로 나눈 이유**
+  - 메타데이터 → **PostgreSQL**. 교재에서 메타데이터 저장소는 별도 DB 서비스이고, 4차의 샤딩·목록 조회 실험도 PG 가 현실적이다. 이미 운영 중인 PG 라 백업·모니터링·`psql` 조회를 그대로 쓴다. 단 Mini Drive 의 `minidrive` DB 가 아니라 **같은 컨테이너의 별도 DB `objstore`** 를 쓴다 — 앱 DB 초기화(통합 테스트의 create_all 등)가 저장소 메타데이터를 건드리지 않게 한다.
+  - object_mapping → **노드 로컬 SQLite**. 교재 권고 그대로다. 이 표는 그 노드 안에서만 쓰이므로 볼륨 파일과 같은 디스크에 두어 같이 옮기고 같이 복구한다. 3차에서 데이터 노드가 여러 개가 되어도 노드마다 파일 하나면 된다.
+  - 두 저장소는 한 트랜잭션으로 묶이지 않는다. 그래서 순서를 고정한다(데이터 먼저, 메타데이터 나중 → 4절).
 
 - 교재처럼 **메타데이터(바뀜)와 데이터(안 바뀜)를 나눈다.** 데이터 저장소는 객체 이름을 모르고 blob ID(UUID)로만 일한다.
 - 1차는 한 프로세스지만, 데이터 저장소는 `DataNode` 인터페이스(`put_blob`/`read_blob`/`delete_blob`) 뒤에 둔다. 3차에서 이 인터페이스를 HTTP 로 바꿔 데이터 노드를 별도 컨테이너로 분리한다.
@@ -107,14 +113,14 @@ segment = (blob_id, blob_offset, length)   # 객체 바이트 = 세그먼트를 
 
 ## 4. 메타데이터 저장소 (9장 "메타데이터 저장소" 절)
 
-`meta.db` (SQLite, WAL 모드). 교재의 버킷·객체 표를 그대로 옮기되, 다음 단계(버전)를 위해 처음부터 `version_id` 를 둔다.
+PostgreSQL 의 `objstore` DB, 드라이버는 백엔드와 같은 asyncpg(연결 풀). 스키마는 objstore 가 기동 시 직접 만든다(표가 적어 alembic 은 두지 않고, `schema_version` 표 하나로 순차 마이그레이션). 교재의 버킷·객체 표를 그대로 옮기되, 다음 단계(버전)를 위해 처음부터 `version_id` 를 둔다.
 
 ```sql
 buckets(bucket_id PK, name UNIQUE, created_at)
 
 objects(
-  bucket_id, key, version_id,           -- 1차는 버전 끔: version_id = 'null' 한 행만
-  size, etag, content_type, user_meta JSON, created_at,
+  bucket_id, key TEXT COLLATE "C", version_id,  -- 1차는 버전 끔: version_id = 'null' 한 행만
+  size, etag, content_type, user_meta JSONB, created_at,
   is_latest, is_delete_marker,
   PRIMARY KEY (bucket_id, key, version_id)
 )
@@ -125,15 +131,18 @@ multipart_parts(upload_id, part_number, blob_id, size, etag, created_at,
                 PRIMARY KEY (upload_id, part_number))
 ```
 
-- **목록 조회**: `(bucket_id, key)` 순서 인덱스로 `key > :start_after AND key LIKE :prefix || '%'` 를 1000개씩 읽는다. continuation-token 은 마지막 키를 base64 로 감싼 값. 교재가 다룬 "샤딩하면 목록 조회가 어려워진다" 문제는 단일 DB 라 1차엔 없다 — 4차 토론 항목.
-- **쓰기 순서**: 교재대로 데이터 먼저, 메타데이터 나중. 그 사이에 죽으면 고아 blob 이 남고, 2차 GC 가 치운다.
+- **키 정렬은 바이트 순서**: S3 목록은 UTF-8 바이트 순으로 정렬된다. PG 기본 콜레이션(로캘 순)을 쓰면 순서가 달라지고 continuation-token 이 꼬이므로 `key` 를 `COLLATE "C"` 로 선언한다.
+- **목록 조회**: `(bucket_id, key)` 인덱스로 `key > :start_after AND key >= :prefix AND key < :prefix_다음값` 범위를 1000개씩 읽는다(LIKE 대신 범위 조건이라 인덱스를 탄다). continuation-token 은 마지막 키를 base64 로 감싼 값. 교재가 다룬 "샤딩하면 목록 조회가 어려워진다" 문제는 단일 DB 라 1차엔 없다 — 4차 토론 항목.
+- **쓰기 순서**: 교재대로 데이터 먼저(SQLite·볼륨 fsync), 메타데이터 나중(PG 커밋). 그 사이에 죽으면 고아 blob 이 남고, 2차 GC 가 치운다. 반대 순서는 "메타데이터는 있는데 데이터가 없는" 객체를 만들므로 쓰지 않는다.
+- **같은 키 동시 PUT**: 마지막 커밋이 이긴다(S3 시맨틱). 덮어쓰기는 `INSERT ... ON CONFLICT DO UPDATE` 한 문장으로 하고, 밀려난 세그먼트의 blob 은 GC 몫이다.
 - ETag: 단일 PUT 은 본문 MD5(hex). 멀티파트는 `md5(파트 MD5 바이너리 이어 붙임)-파트수` — S3 와 같은 규칙이라 boto3 가 이상하게 여기지 않는다.
 - 멀티파트 규칙: 파트 번호 1~10,000, 마지막을 뺀 파트는 5 MiB 이상(`EntityTooSmall`). Mini Drive 파트는 8 MiB / 10 MiB 라 통과한다.
 
 ## 5. Mini Drive 에 끼우기
 
 - compose 서비스 이름·호스트는 그대로 `objectStorage` / `objectstorage:9000`. 백엔드·nginx 설정은 손대지 않는다.
-- `docker-compose.objstore.yml`(override)이 `objectStorage` 의 image 를 `objstore` 빌드로, `objectStorage-init` 을 objstore 이미지의 `objstore init-bucket` 으로 바꾼다.
+- `docker-compose.objstore.yml`(override)이 `objectStorage` 의 image 를 `objstore` 빌드로, `objectStorage-init` 을 objstore 이미지의 `objstore init` 으로 바꾼다. `init` 은 ① `objstore` DB 가 없으면 만들고(PG 초기화 스크립트는 빈 볼륨에서만 돌기 때문에 앱이 직접 한다) ② 스키마를 맞추고 ③ 버킷을 만든다.
+- objstore 는 `db` 에 `depends_on: service_healthy` 를 건다. 접속 정보는 기존 `POSTGRES_USER`/`POSTGRES_PASSWORD` 를 쓰고 DB 이름만 `OBJSTORE_DB`(기본 `objstore`)로 다르게 한다.
   ```
   docker compose -f docker-compose.yml -f docker-compose.objstore.yml up -d
   ```
@@ -148,8 +157,9 @@ multipart_parts(upload_id, part_number, blob_id, size, etag, created_at,
 - **완료 조건**
   1. objstore 자체 테스트: needle 형식·rebuild-index, SigV4(botocore 로 만든 서명·presign 을 검증), 1절 표의 각 API 를 boto3 로 직접 호출하는 적합성 테스트.
   2. Mini Drive 통합 테스트 전체 통과 — 격리 스택(`-p minidrive-test`) + objstore override.
-  3. 게이트웨이 curl 검증: 다운로드, 공유 링크 다운로드, 동영상 Range 요청(206), 텍스트 미리보기, 재개 업로드 중단·재개, 버전 복원.
-  4. rclone 으로 RustFS → objstore 복사 후 개수·크기 일치.
+  3. 동시성: 업로드 10건 + Range 다운로드 20건을 동시에 돌려도 오류 없이 끝나고, 결과 바이트가 원본 MD5 와 일치(30명 규모 기준).
+  4. 게이트웨이 curl 검증: 다운로드, 공유 링크 다운로드, 동영상 Range 요청(206), 텍스트 미리보기, 재개 업로드 중단·재개, 버전 복원.
+  5. rclone 으로 RustFS → objstore 복사 후 개수·크기 일치.
 - **안 하는 것**: 버전(S3 버저닝), GC, 복제, 소거 코드, 성능 튜닝.
 
 ### 2차 — 버전과 쓰레기 수집 (9장 "객체 버전", "쓰레기 수집")
@@ -163,7 +173,7 @@ multipart_parts(upload_id, part_number, blob_id, size, etag, created_at,
 - 이어서 소거 코드(4+2)를 직접 구현(GF(2⁸) 리드-솔로몬)해 복제와 저장 효율·복구 비용을 비교한다.
 
 ### 4차 (선택) — 메타데이터 확장 토론
-- `hash(bucket_id, key)` 샤딩을 실험하고, 샤딩 때문에 어려워진 목록 조회를 교재 방식(샤드별 조회 후 병합 / 목록 전용 비정규화 표)으로 풀어 본다.
+- PG 를 여러 개 띄워 `hash(bucket_id, key)` 샤딩을 실험하고, 샤딩 때문에 어려워진 목록 조회를 교재 방식(샤드별 조회 후 병합 / 목록 전용 비정규화 표)으로 풀어 본다.
 
 ## 7. 위험과 대응
 
@@ -171,6 +181,8 @@ multipart_parts(upload_id, part_number, blob_id, size, etag, created_at,
 |---|---|
 | SigV4 세부(정규화 규칙, 빈 쿼리값, 경로 인코딩) 불일치로 403 | botocore 가 만든 요청을 테스트 픽스처로 써서 같은 정규 요청을 만들었는지 비교 |
 | boto3 가 aws-chunked(스트리밍 서명) 로 보내는 경우 | Mini Drive 설정(`request_checksum_calculation=when_required`, http)에선 쓰지 않는다. 오면 `NotImplemented` 로 분명히 거절 |
-| Python 처리량 | 사용자 1명이라 1차에선 문제 아님. 측정만 해 두고, 필요하면 읽기 경로부터 최적화 |
+| Python 처리량 | 30명 규모면 디스크·네트워크가 먼저 막힐 가능성이 크다. uvicorn 워커 여러 개는 볼륨 쓰기 잠금을 프로세스 간에 나눠야 해서 1차는 **워커 1개 + 비동기 I/O(파일 읽기·쓰기는 스레드)** 로 가고, 6절 동시성 조건으로 확인한다 |
+| 볼륨 쓰기 잠금 대기 | 본문을 먼저 임시 파일로 받고 잠금은 "이어 붙이기 + fsync" 동안만 쥔다. 파트 상한이 10 MiB 라 잠금 시간은 디스크 쓰기 수십 ms 수준 |
+| PG 장애 = 저장소 장애 | Mini Drive 자체가 이미 같은 PG 에 의존하므로 새로 늘어나는 장애 지점은 아니다 |
 | 버그로 데이터 손상 | 원본은 OneDrive. RustFS 로 되돌리는 override 제거 한 줄 + DB 키 기준 재업로드 |
 | 볼륨 파일 꼬리 손상(쓰기 도중 강제 종료) | 기동 시 쓰기 볼륨 끝을 검사해 매핑에 없는 꼬리를 잘라 낸다 |
