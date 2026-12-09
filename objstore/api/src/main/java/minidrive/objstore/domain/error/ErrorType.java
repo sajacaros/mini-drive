@@ -9,6 +9,11 @@ public enum ErrorType {
     BUCKET_ALREADY_EXISTS,
     INVALID_KEY,
     OBJECT_NOT_FOUND,
+    /** 최신 버전이 삭제 표시다(객체가 지워진 것으로 보인다). */
+    OBJECT_DELETED,
+    VERSION_NOT_FOUND,
+    /** 요청한 버전이 삭제 표시라 데이터가 없다. */
+    VERSION_IS_DELETE_MARKER,
     UPLOAD_NOT_FOUND,
     INVALID_PART,
     INVALID_PART_ORDER,

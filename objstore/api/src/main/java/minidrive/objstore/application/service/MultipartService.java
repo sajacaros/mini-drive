@@ -22,6 +22,8 @@ import minidrive.objstore.domain.object.ObjectMetadata;
 import minidrive.objstore.domain.object.ResolvedRange;
 import minidrive.objstore.domain.object.Segments;
 import minidrive.objstore.domain.object.StoredObject;
+import minidrive.objstore.domain.object.VersionId;
+import minidrive.objstore.domain.object.VersioningRules;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -34,14 +36,16 @@ class MultipartService implements MultipartUseCase {
 
     private final MultipartRepository uploads;
     private final ObjectRepository objects;
+    private final ObjectVersions versions;
     private final BlobWriter blobWriter;
     private final BucketGuard bucketGuard;
     private final Clock clock;
 
-    MultipartService(MultipartRepository uploads, ObjectRepository objects, BlobWriter blobWriter,
-                     BucketGuard bucketGuard, Clock clock) {
+    MultipartService(MultipartRepository uploads, ObjectRepository objects, ObjectVersions versions,
+                     BlobWriter blobWriter, BucketGuard bucketGuard, Clock clock) {
         this.uploads = uploads;
         this.objects = objects;
+        this.versions = versions;
         this.blobWriter = blobWriter;
         this.bucketGuard = bucketGuard;
         this.clock = clock;
@@ -49,7 +53,7 @@ class MultipartService implements MultipartUseCase {
 
     @Override
     public MultipartUpload initiate(ObjectLocator target, ObjectMetadata metadata) {
-        bucketGuard.requireExists(target.bucket());
+        bucketGuard.require(target.bucket());
         MultipartUpload upload = new MultipartUpload(UploadId.generate(), target, metadata, clock.instant());
         uploads.create(upload);
         return upload;
@@ -67,10 +71,10 @@ class MultipartService implements MultipartUseCase {
     @Override
     @Transactional
     public Part uploadPartCopy(ObjectLocator target, UploadId uploadId, PartNumber number,
-                               ObjectLocator source, Optional<ByteRange> sourceRange) {
+                               ObjectLocator source, Optional<VersionId> sourceVersion,
+                               Optional<ByteRange> sourceRange) {
         requireUpload(uploadId, target);
-        StoredObject original = objects.find(source)
-                .orElseThrow(() -> new ObjstoreException(ErrorType.OBJECT_NOT_FOUND, "복사할 객체가 없다: " + source));
+        StoredObject original = versions.requireData(source, sourceVersion);
         ResolvedRange range = sourceRange.map(r -> r.resolve(original.size()))
                 .orElse(ResolvedRange.whole(original.size()));
         ETag etag = ETag.derived("%s|%d-%d".formatted(original.etag().value(), range.start(), range.endExclusive()));
@@ -97,7 +101,9 @@ class MultipartService implements MultipartUseCase {
         MultipartUpload upload = uploads.findForUpdate(uploadId, target).orElseThrow(() -> noSuchUpload(uploadId));
         List<Part> uploaded = uploads.findParts(uploadId, 0, PartNumber.MAX);
         MultipartAssembly.Result assembled = MultipartAssembly.assemble(uploaded, requested);
-        StoredObject object = new StoredObject(target, assembled.etag(), upload.metadata(), clock.instant(), assembled.segments());
+        VersionId version = VersioningRules.versionForWrite(bucketGuard.require(target.bucket()).versioning());
+        StoredObject object = new StoredObject(target, version, assembled.etag(), upload.metadata(), clock.instant(),
+                assembled.segments());
         objects.save(object);
         uploads.delete(uploadId);
         return object;

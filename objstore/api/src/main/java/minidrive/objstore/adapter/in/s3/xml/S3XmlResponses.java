@@ -6,6 +6,10 @@ import java.util.function.UnaryOperator;
 import minidrive.objstore.adapter.in.s3.request.AwsUriEncoder;
 import minidrive.objstore.application.port.in.MultipartUseCase.PartsPage;
 import minidrive.objstore.application.port.in.ObjectUseCase.DeleteOutcome;
+import minidrive.objstore.application.port.in.ObjectUseCase.DeleteResult;
+import minidrive.objstore.domain.bucket.VersioningStatus;
+import minidrive.objstore.domain.listing.VersionEntry;
+import minidrive.objstore.domain.listing.VersionListing;
 import minidrive.objstore.domain.listing.ListingPage;
 import minidrive.objstore.domain.listing.ListingQuery;
 import minidrive.objstore.domain.multipart.MultipartUpload;
@@ -140,18 +144,74 @@ public final class S3XmlResponses {
         return xml.toBytes();
     }
 
-    /** quiet 이면 실패한 것만 적는다. */
+    /** quiet 이면 실패한 것만 적는다. 버전 관련 필드는 버전이 있을 때만 적는다. */
     public static byte[] deleteResult(List<DeleteOutcome> outcomes, boolean quiet) {
         XmlDocument xml = XmlDocument.s3("DeleteResult");
         for (DeleteOutcome outcome : outcomes) {
+            String key = outcome.target().key().value();
             if (outcome.failure().isPresent()) {
-                xml.start("Error")
-                        .element("Key", outcome.key().value())
-                        .element("Code", "InternalError")
-                        .element("Message", outcome.failure().get())
-                        .end();
+                xml.start("Error").element("Key", key);
+                outcome.target().versionId().ifPresent(v -> xml.element("VersionId", v.value()));
+                xml.element("Code", "InternalError").element("Message", outcome.failure().get()).end();
             } else if (!quiet) {
-                xml.start("Deleted").element("Key", outcome.key().value()).end();
+                DeleteResult result = outcome.result().orElseThrow();
+                xml.start("Deleted").element("Key", key);
+                outcome.target().versionId().ifPresent(v -> xml.element("VersionId", v.value()));
+                if (result.deleteMarker()) {
+                    xml.element("DeleteMarker", true);
+                    if (outcome.target().versionId().isEmpty()) {
+                        result.versionId().ifPresent(v -> xml.element("DeleteMarkerVersionId", v.value()));
+                    }
+                }
+                xml.end();
+            }
+        }
+        return xml.toBytes();
+    }
+
+    /** GetBucketVersioning. 한 번도 켜지 않은 버킷은 Status 가 없다. */
+    public static byte[] versioningConfiguration(VersioningStatus status) {
+        XmlDocument xml = XmlDocument.s3("VersioningConfiguration");
+        switch (status) {
+            case ENABLED -> xml.element("Status", "Enabled");
+            case SUSPENDED -> xml.element("Status", "Suspended");
+            case UNVERSIONED -> {
+            }
+        }
+        return xml.toBytes();
+    }
+
+    /** ListObjectVersions. Version 과 DeleteMarker 를 순서대로 섞어 적는다. */
+    public static byte[] listVersions(VersionListing.Query query, VersionListing.Page page,
+                                      String keyMarker, String versionIdMarker) {
+        XmlDocument xml = XmlDocument.s3("ListVersionsResult")
+                .element("Name", query.bucket().value())
+                .element("Prefix", query.prefix())
+                .element("KeyMarker", keyMarker)
+                .element("VersionIdMarker", versionIdMarker);
+        page.next().ifPresent(next -> {
+            xml.element("NextKeyMarker", next.key());
+            next.versionId().ifPresent(v -> xml.element("NextVersionIdMarker", v.value()));
+        });
+        xml.element("MaxKeys", query.maxKeys()).element("IsTruncated", page.next().isPresent());
+        for (VersionEntry entry : page.entries()) {
+            if (entry.deleteMarker()) {
+                xml.start("DeleteMarker")
+                        .element("Key", entry.key().value())
+                        .element("VersionId", entry.versionId().value())
+                        .element("IsLatest", entry.latest())
+                        .element("LastModified", S3Time.xml(entry.lastModified()))
+                        .end();
+            } else {
+                xml.start("Version")
+                        .element("Key", entry.key().value())
+                        .element("VersionId", entry.versionId().value())
+                        .element("IsLatest", entry.latest())
+                        .element("LastModified", S3Time.xml(entry.lastModified()))
+                        .element("ETag", entry.etag().quoted())
+                        .element("Size", entry.size())
+                        .element("StorageClass", "STANDARD")
+                        .end();
             }
         }
         return xml.toBytes();

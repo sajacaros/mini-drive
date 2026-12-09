@@ -11,7 +11,11 @@ import javax.xml.stream.XMLStreamException;
 import javax.xml.stream.XMLStreamReader;
 import minidrive.objstore.adapter.in.s3.error.S3ErrorCode;
 import minidrive.objstore.adapter.in.s3.error.S3Exception;
+import minidrive.objstore.adapter.in.s3.request.VersionHeaders;
+import minidrive.objstore.application.port.in.ObjectUseCase.DeleteTarget;
+import minidrive.objstore.domain.bucket.VersioningStatus;
 import minidrive.objstore.domain.multipart.CompletedPart;
+import minidrive.objstore.domain.object.ObjectKey;
 import minidrive.objstore.domain.multipart.PartNumber;
 import minidrive.objstore.domain.object.ETag;
 
@@ -23,7 +27,7 @@ public final class S3XmlRequests {
     private S3XmlRequests() {
     }
 
-    public record DeleteRequest(boolean quiet, List<String> keys) {
+    public record DeleteRequest(boolean quiet, List<DeleteTarget> targets) {
     }
 
     /** &lt;CompleteMultipartUpload&gt;&lt;Part&gt;&lt;PartNumber/&gt;&lt;ETag/&gt;&lt;/Part&gt;... */
@@ -42,20 +46,35 @@ public final class S3XmlRequests {
 
     /** &lt;Delete&gt;&lt;Quiet/&gt;&lt;Object&gt;&lt;Key/&gt;&lt;/Object&gt;... */
     public static DeleteRequest deleteRequest(byte[] body) {
-        List<String> keys = new ArrayList<>();
+        List<DeleteTarget> targets = new ArrayList<>();
         boolean[] quiet = {false};
         forEachChild(body, "Object", fields -> {
             String key = fields.get("Key");
             if (key == null) {
                 throw malformed("Object 에 Key 가 없다");
             }
-            keys.add(key);
+            targets.add(new DeleteTarget(new ObjectKey(key), VersionHeaders.parse(fields.get("VersionId"))));
         }, (name, text) -> {
             if (name.equals("Quiet")) {
                 quiet[0] = Boolean.parseBoolean(text.strip());
             }
         });
-        return new DeleteRequest(quiet[0], keys);
+        return new DeleteRequest(quiet[0], targets);
+    }
+
+    /** &lt;VersioningConfiguration&gt;&lt;Status&gt;Enabled|Suspended&lt;/Status&gt;... */
+    public static VersioningStatus versioningStatus(byte[] body) {
+        String[] status = {null};
+        forEachRootField(body, (name, text) -> {
+            if (name.equals("Status")) {
+                status[0] = text.strip();
+            }
+        });
+        return switch (status[0] == null ? "" : status[0]) {
+            case "Enabled" -> VersioningStatus.ENABLED;
+            case "Suspended" -> VersioningStatus.SUSPENDED;
+            default -> throw malformed("Status 는 Enabled 또는 Suspended 여야 한다");
+        };
     }
 
     private interface ChildHandler {
@@ -65,6 +84,14 @@ public final class S3XmlRequests {
     private interface RootFieldHandler {
         void accept(String name, String text);
     }
+
+    /** 루트 바로 아래의 단순 요소만 본다(반복 자식 요소가 없는 문서용). */
+    private static void forEachRootField(byte[] body, RootFieldHandler rootField) {
+        forEachChild(body, NO_CHILD, fields -> { }, rootField);
+    }
+
+    /** XML 요소 이름이 될 수 없는 값 — 어떤 요소도 반복 자식으로 보지 않게 한다. */
+    private static final String NO_CHILD = "";
 
     private static void forEachChild(byte[] body, String childName, ChildHandler handler) {
         forEachChild(body, childName, handler, (name, text) -> { });

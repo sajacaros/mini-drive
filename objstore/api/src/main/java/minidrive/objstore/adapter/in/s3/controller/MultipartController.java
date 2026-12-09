@@ -4,6 +4,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import minidrive.objstore.adapter.in.s3.request.CopySource;
 import minidrive.objstore.adapter.in.s3.request.MetadataHeaders;
 import minidrive.objstore.adapter.in.s3.request.RequestBodies;
+import minidrive.objstore.adapter.in.s3.request.VersionHeaders;
 import minidrive.objstore.adapter.in.s3.xml.S3XmlRequests;
 import minidrive.objstore.adapter.in.s3.xml.S3XmlResponses;
 import minidrive.objstore.application.port.in.MultipartUseCase;
@@ -15,6 +16,8 @@ import minidrive.objstore.domain.multipart.PartNumber;
 import minidrive.objstore.domain.multipart.UploadId;
 import minidrive.objstore.domain.object.ObjectLocator;
 import minidrive.objstore.domain.object.StoredObject;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -60,8 +63,9 @@ class MultipartController {
                                           @RequestParam int partNumber,
                                           @RequestParam String uploadId,
                                           HttpServletRequest request) {
+        CopySource.Source source = CopySource.source(request);
         Part part = multipart.uploadPartCopy(target, new UploadId(uploadId), new PartNumber(partNumber),
-                CopySource.locator(request), CopySource.range(request));
+                source.locator(), source.versionId(), CopySource.range(request));
         return BucketController.xml(S3XmlResponses.copyPartResult(part));
     }
 
@@ -83,7 +87,10 @@ class MultipartController {
     ResponseEntity<byte[]> complete(ObjectLocator target, @RequestParam String uploadId, HttpServletRequest request) {
         var parts = S3XmlRequests.completedParts(RequestBodies.readSmall(request, MAX_COMPLETE_BODY));
         StoredObject object = multipart.complete(target, new UploadId(uploadId), parts);
-        return BucketController.xml(S3XmlResponses.completeMultipartUpload(object));
+        HttpHeaders headers = new HttpHeaders();
+        VersionHeaders.put(headers, VersionHeaders.VERSION_ID, object.versionId());
+        return ResponseEntity.ok().headers(headers).contentType(MediaType.APPLICATION_XML)
+                .body(S3XmlResponses.completeMultipartUpload(object));
     }
 
     @DeleteMapping(params = "uploadId")

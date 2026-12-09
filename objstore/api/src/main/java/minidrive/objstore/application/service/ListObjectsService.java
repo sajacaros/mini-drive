@@ -30,7 +30,7 @@ class ListObjectsService implements ListObjectsUseCase {
     @Override
     @Transactional(readOnly = true)
     public ListingPage list(ListingQuery query) {
-        bucketGuard.requireExists(query.bucket());
+        bucketGuard.require(query.bucket());
         ListingBuilder builder = new ListingBuilder(query);
         String after = query.cursor().resumeAfter();
         while (!builder.isDone()) {

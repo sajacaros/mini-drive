@@ -15,21 +15,23 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import minidrive.objstore.domain.bucket.BucketName;
+import minidrive.objstore.domain.listing.VersionEntry;
+import minidrive.objstore.domain.object.DeleteMarker;
 import minidrive.objstore.domain.object.ETag;
 import minidrive.objstore.domain.object.ObjectKey;
 import minidrive.objstore.domain.object.ObjectLocator;
 import minidrive.objstore.domain.object.ObjectMetadata;
 import minidrive.objstore.domain.object.ObjectSummary;
+import minidrive.objstore.domain.object.ObjectVersion;
 import minidrive.objstore.domain.object.StoredObject;
+import minidrive.objstore.domain.object.VersionId;
 import org.hibernate.annotations.JdbcTypeCode;
 import org.hibernate.type.SqlTypes;
 
+/** 객체 버전 하나(데이터 버전 또는 삭제 표시). 행 id 순서가 같은 키 안의 버전 순서다. */
 @Entity
 @Table(name = "objects")
 class ObjectEntity {
-
-    /** 버전을 켜지 않은 버킷의 객체가 갖는 버전 표기(S3 와 같음). */
-    static final String NULL_VERSION = "null";
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
@@ -44,13 +46,18 @@ class ObjectEntity {
     @Column(name = "version_id", nullable = false)
     private String versionId;
 
+    @Column(name = "is_latest", nullable = false)
+    private boolean latest;
+
+    @Column(name = "is_delete_marker", nullable = false)
+    private boolean deleteMarker;
+
     @Column(nullable = false)
     private long size;
 
-    @Column(nullable = false)
     private String etag;
 
-    @Column(name = "content_type", nullable = false)
+    @Column(name = "content_type")
     private String contentType;
 
     @JdbcTypeCode(SqlTypes.JSON)
@@ -68,29 +75,48 @@ class ObjectEntity {
     protected ObjectEntity() {
     }
 
-    static ObjectEntity create(Long bucketId, StoredObject object) {
+    /** 새 최신 버전으로 만든다. */
+    static ObjectEntity latest(Long bucketId, ObjectVersion version) {
         ObjectEntity entity = new ObjectEntity();
         entity.bucketId = bucketId;
-        entity.key = object.locator().key().value();
-        entity.versionId = NULL_VERSION;
-        entity.overwriteWith(object);
+        entity.key = version.locator().key().value();
+        entity.versionId = version.versionId().value();
+        entity.latest = true;
+        entity.lastModified = version.lastModified();
+        entity.userMetadata = Map.of();
+        switch (version) {
+            case StoredObject object -> {
+                entity.size = object.size();
+                entity.etag = object.etag().value();
+                entity.contentType = object.metadata().contentType();
+                entity.userMetadata = object.metadata().userMetadata();
+                entity.segments.addAll(SegmentEmbeddable.from(object.segments()));
+            }
+            case DeleteMarker marker -> entity.deleteMarker = true;
+        }
         return entity;
     }
 
-    /** 같은 키에 새 내용을 쓴다. 세그먼트 목록도 통째로 바뀐다. */
-    void overwriteWith(StoredObject object) {
-        size = object.size();
-        etag = object.etag().value();
-        contentType = object.metadata().contentType();
-        userMetadata = object.metadata().userMetadata();
-        lastModified = object.lastModified();
-        segments.clear();
-        segments.addAll(SegmentEmbeddable.from(object.segments()));
+    boolean isLatest() {
+        return latest;
     }
 
-    StoredObject toDomain(BucketName bucket) {
+    Long id() {
+        return id;
+    }
+
+    void promoteToLatest() {
+        latest = true;
+    }
+
+    ObjectVersion toDomain(BucketName bucket) {
+        ObjectLocator locator = new ObjectLocator(bucket, new ObjectKey(key));
+        if (deleteMarker) {
+            return new DeleteMarker(locator, new VersionId(versionId), lastModified);
+        }
         return new StoredObject(
-                new ObjectLocator(bucket, new ObjectKey(key)),
+                locator,
+                new VersionId(versionId),
                 new ETag(etag),
                 new ObjectMetadata(contentType, userMetadata),
                 lastModified,
@@ -99,5 +125,10 @@ class ObjectEntity {
 
     ObjectSummary toSummary() {
         return new ObjectSummary(new ObjectKey(key), size, new ETag(etag), lastModified);
+    }
+
+    VersionEntry toVersionEntry() {
+        return new VersionEntry(new ObjectKey(key), new VersionId(versionId), latest, deleteMarker,
+                deleteMarker ? null : new ETag(etag), size, lastModified);
     }
 }
