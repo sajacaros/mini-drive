@@ -1,6 +1,9 @@
 package minidrive.objstore.application.port.out;
 
 import java.io.InputStream;
+import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
 import minidrive.objstore.domain.object.BlobId;
 import minidrive.objstore.domain.object.Segment;
 
@@ -17,4 +20,13 @@ public interface BlobStore {
     void delete(BlobId id);
 
     boolean isAvailable();
+
+    /**
+     * 삭제되지 않았고 createdBefore 전에 만들어진 blob 을 id 순으로 after 다음부터 limit 개.
+     * 쓰레기 수집이 메타데이터와 대조할 때 쓴다.
+     */
+    List<StoredBlob> list(Optional<BlobId> after, Instant createdBefore, int limit);
+
+    record StoredBlob(BlobId id, long size, Instant createdAt) {
+    }
 }

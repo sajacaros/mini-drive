@@ -3,9 +3,12 @@
 // 데이터 노드는 객체·버킷을 모르고 blob 만 안다. 호출자는 API 서비스 하나뿐이다.
 //
 //	PUT    /blobs        본문 저장 → 201 {"blob_id","size","crc32c"}
+//	GET    /blobs        살아 있는 blob 목록(id 순, ?after=&created_before=unix밀리초&limit=) — 쓰레기 수집용
 //	GET    /blobs/{id}   200 또는 206(Range). 없으면 404
 //	HEAD   /blobs/{id}   GET 과 같은 헤더
 //	DELETE /blobs/{id}   삭제 표시. 없어도 204
+//	POST   /compact      압축 실행(?min_garbage_ratio=, 기본 0.5) — 평소엔 주기 실행
+//	GET    /stats        디스크 사용 현황
 //	GET    /health       인증 없음
 package server
 
@@ -19,6 +22,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/sajacaros/mini-drive/objstore/datanode/internal/store"
 )
@@ -37,6 +41,9 @@ func New(st *store.Store, token string, log *slog.Logger) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", s.health)
 	mux.HandleFunc("PUT /blobs", s.auth(s.put))
+	mux.HandleFunc("GET /blobs", s.auth(s.list))
+	mux.HandleFunc("POST /compact", s.auth(s.compact))
+	mux.HandleFunc("GET /stats", s.auth(s.stats))
 	mux.HandleFunc("GET /blobs/{id}", s.auth(s.get))
 	mux.HandleFunc("HEAD /blobs/{id}", s.auth(s.get))
 	mux.HandleFunc("DELETE /blobs/{id}", s.auth(s.delete))
@@ -122,6 +129,7 @@ func (s *Server) get(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	defer b.Close()
 	h := w.Header()
 	h.Set("Content-Type", "application/octet-stream")
 	h.Set("Accept-Ranges", "bytes")
@@ -158,6 +166,77 @@ func (s *Server) get(w http.ResponseWriter, r *http.Request) {
 		}
 		panic(http.ErrAbortHandler)
 	}
+}
+
+type listedBlob struct {
+	BlobID    string `json:"blob_id"`
+	Size      int64  `json:"size"`
+	CreatedAt int64  `json:"created_at"`
+}
+
+type listResponse struct {
+	Blobs []listedBlob `json:"blobs"`
+}
+
+func (s *Server) list(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit, err := strconv.Atoi(q.Get("limit"))
+	if err != nil || limit <= 0 || limit > 1000 {
+		limit = 1000
+	}
+	createdBefore := time.Now()
+	if v := q.Get("created_before"); v != "" {
+		ms, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "created_before 는 unix 밀리초다")
+			return
+		}
+		createdBefore = time.UnixMilli(ms)
+	}
+	blobs, err := s.store.List(q.Get("after"), createdBefore, limit)
+	if err != nil {
+		s.log.Error("blob 목록 실패", "err", err)
+		writeError(w, http.StatusInternalServerError, "목록 실패")
+		return
+	}
+	out := listResponse{Blobs: make([]listedBlob, 0, len(blobs))}
+	for _, b := range blobs {
+		out.Blobs = append(out.Blobs, listedBlob{BlobID: b.ID.String(), Size: b.Size, CreatedAt: b.CreatedAt.UnixMilli()})
+	}
+	writeJSON(w, out)
+}
+
+func (s *Server) compact(w http.ResponseWriter, r *http.Request) {
+	ratio := 0.5
+	if v := r.URL.Query().Get("min_garbage_ratio"); v != "" {
+		parsed, err := strconv.ParseFloat(v, 64)
+		if err != nil || parsed < 0 || parsed > 1 {
+			writeError(w, http.StatusBadRequest, "min_garbage_ratio 는 0~1 이다")
+			return
+		}
+		ratio = parsed
+	}
+	rep, err := s.store.Compact(ratio)
+	if err != nil {
+		s.log.Error("압축 실패", "err", err)
+		writeError(w, http.StatusInternalServerError, "압축 실패")
+		return
+	}
+	writeJSON(w, rep)
+}
+
+func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
+	st, err := s.store.Stats()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, st)
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(v)
 }
 
 func (s *Server) delete(w http.ResponseWriter, r *http.Request) {

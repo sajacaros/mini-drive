@@ -184,6 +184,10 @@ services:
       - "8080"
     environment:
       DATANODE_TOKEN: ${OBJSTORE_DATANODE_TOKEN:-change-me-datanode-token}
+      # 쓰레기 비율이 기준 이상인 봉인 볼륨을 주기적으로 압축한다(spec/objstore-design.md 9.2절)
+      DATANODE_VOLUME_MAX: ${DATANODE_VOLUME_MAX:-1073741824}   # 볼륨 봉인 크기(바이트)
+      DATANODE_COMPACT_INTERVAL: ${DATANODE_COMPACT_INTERVAL:-1h}
+      DATANODE_COMPACT_MIN_GARBAGE: ${DATANODE_COMPACT_MIN_GARBAGE:-0.5}
     volumes:
       - objstore_data:/data
     healthcheck:
@@ -213,6 +217,9 @@ services:
       S3_ACCESS_KEY: ${S3_ACCESS_KEY:-s3admin}
       S3_SECRET_KEY: ${S3_SECRET_KEY:-change-me-in-production}
       S3_BUCKET: ${S3_BUCKET:-minidrive}
+      # 쓰레기 수집(spec 9.1절): 주기와, 안 쓰인 blob 을 지우기까지 기다리는 유예 시간
+      OBJSTORE_GC_INTERVAL: ${OBJSTORE_GC_INTERVAL:-1h}
+      OBJSTORE_GC_GRACE: ${OBJSTORE_GC_GRACE:-24h}
     depends_on:
       objectStorage-init:
         condition: service_completed_successfully

@@ -3,6 +3,9 @@ package minidrive.objstore.adapter.out.datanode;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import java.io.InputStream;
 import java.net.http.HttpClient;
+import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
 import minidrive.objstore.application.port.out.BlobStore;
 import minidrive.objstore.domain.error.ErrorType;
 import minidrive.objstore.domain.error.ObjstoreException;
@@ -96,6 +99,35 @@ class DataNodeBlobStore implements BlobStore {
             return client.get().uri("/health").retrieve().toBodilessEntity().getStatusCode().is2xxSuccessful();
         } catch (RestClientException e) {
             return false;
+        }
+    }
+
+    private record ListedBlob(@JsonProperty("blob_id") String blobId, long size,
+                              @JsonProperty("created_at") long createdAt) {
+    }
+
+    private record ListResponse(List<ListedBlob> blobs) {
+    }
+
+    @Override
+    public List<StoredBlob> list(Optional<BlobId> after, Instant createdBefore, int limit) {
+        try {
+            ListResponse response = client.get()
+                    .uri(uri -> uri.path("/blobs")
+                            .queryParam("after", after.map(BlobId::toString).orElse(""))
+                            .queryParam("created_before", createdBefore.toEpochMilli())
+                            .queryParam("limit", limit)
+                            .build())
+                    .retrieve()
+                    .body(ListResponse.class);
+            if (response == null || response.blobs() == null) {
+                return List.of();
+            }
+            return response.blobs().stream()
+                    .map(b -> new StoredBlob(BlobId.parse(b.blobId()), b.size(), Instant.ofEpochMilli(b.createdAt())))
+                    .toList();
+        } catch (RestClientException e) {
+            throw unavailable("blob 목록 실패", e);
         }
     }
 

@@ -9,6 +9,8 @@
 //	DATANODE_ADDR        기본 :8080
 //	DATANODE_DATA_DIR    기본 /data
 //	DATANODE_VOLUME_MAX  볼륨 봉인 크기(바이트), 기본 1 GiB
+//	DATANODE_COMPACT_INTERVAL      압축 주기(Go duration, 기본 1h, 0 이면 끔)
+//	DATANODE_COMPACT_MIN_GARBAGE   이 비율 이상 쓰레기인 봉인 볼륨만 압축(기본 0.5)
 //	DATANODE_TOKEN       API 서비스와 공유하는 토큰. 비어 있으면 기동하지 않는다
 //	                     (DATANODE_INSECURE_NO_TOKEN=1 이면 인증 없이 기동 — 로컬 실험용)
 package main
@@ -95,6 +97,9 @@ func serve(log *slog.Logger, dir string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	if err := startCompaction(ctx, log, st); err != nil {
+		return err
+	}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
 	log.Info("datanode 기동", "addr", srv.Addr, "dir", dir)
@@ -123,5 +128,39 @@ func healthcheck() error {
 	if res.StatusCode != http.StatusOK {
 		return fmt.Errorf("health %d", res.StatusCode)
 	}
+	return nil
+}
+
+// startCompaction 은 주기적으로 압축을 돌린다(spec/objstore-design.md 9.2절).
+func startCompaction(ctx context.Context, log *slog.Logger, st *store.Store) error {
+	interval, err := time.ParseDuration(env("DATANODE_COMPACT_INTERVAL", "1h"))
+	if err != nil {
+		return fmt.Errorf("DATANODE_COMPACT_INTERVAL: %w", err)
+	}
+	ratio, err := strconv.ParseFloat(env("DATANODE_COMPACT_MIN_GARBAGE", "0.5"), 64)
+	if err != nil || ratio < 0 || ratio > 1 {
+		return fmt.Errorf("DATANODE_COMPACT_MIN_GARBAGE 는 0~1 이다")
+	}
+	if interval <= 0 {
+		log.Info("주기 압축 꺼짐")
+		return nil
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				rep, err := st.Compact(ratio)
+				if err != nil {
+					log.Error("주기 압축 실패", "err", err)
+				} else if rep.Volumes > 0 {
+					log.Info("주기 압축", "volumes", rep.Volumes, "moved_blobs", rep.MovedBlobs, "reclaimed_bytes", rep.ReclaimedBytes)
+				}
+			}
+		}
+	}()
 	return nil
 }
