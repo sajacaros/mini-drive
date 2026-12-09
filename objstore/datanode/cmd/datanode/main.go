@@ -1,0 +1,127 @@
+// datanode 는 objstore 의 데이터 노드다.
+//
+//	datanode serve           HTTP 서버(기본)
+//	datanode rebuild-index   data.db 를 볼륨 파일로부터 다시 만든다(서버를 멈춘 뒤에)
+//	datanode healthcheck     자기 /health 를 부른다(이미지에 curl 이 없어 compose healthcheck 용)
+//
+// 설정은 환경 변수로 받는다.
+//
+//	DATANODE_ADDR        기본 :8080
+//	DATANODE_DATA_DIR    기본 /data
+//	DATANODE_VOLUME_MAX  볼륨 봉인 크기(바이트), 기본 1 GiB
+//	DATANODE_TOKEN       API 서비스와 공유하는 토큰. 비어 있으면 기동하지 않는다
+//	                     (DATANODE_INSECURE_NO_TOKEN=1 이면 인증 없이 기동 — 로컬 실험용)
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"syscall"
+	"time"
+
+	"github.com/sajacaros/mini-drive/objstore/datanode/internal/server"
+	"github.com/sajacaros/mini-drive/objstore/datanode/internal/store"
+)
+
+func env(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func main() {
+	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	cmd := "serve"
+	if len(os.Args) > 1 {
+		cmd = os.Args[1]
+	}
+	dir := env("DATANODE_DATA_DIR", "/data")
+
+	var err error
+	switch cmd {
+	case "serve":
+		err = serve(log, dir)
+	case "healthcheck":
+		err = healthcheck()
+	case "rebuild-index":
+		var rep store.RebuildReport
+		rep, err = store.RebuildIndex(dir)
+		if err == nil {
+			log.Info("매핑 재구성 완료", "volumes", rep.Volumes, "blobs", rep.Blobs,
+				"corrupt", rep.Corrupt, "tail_bytes", rep.TailBytes, "deletes_lost", rep.DeletesLost)
+		}
+	default:
+		err = fmt.Errorf("알 수 없는 명령 %q (serve | rebuild-index | healthcheck)", cmd)
+	}
+	if err != nil {
+		log.Error("종료", "err", err)
+		os.Exit(1)
+	}
+}
+
+func serve(log *slog.Logger, dir string) error {
+	token := os.Getenv("DATANODE_TOKEN")
+	if token == "" && os.Getenv("DATANODE_INSECURE_NO_TOKEN") != "1" {
+		return errors.New("DATANODE_TOKEN 이 비어 있다")
+	}
+	var opts store.Options
+	if v := os.Getenv("DATANODE_VOLUME_MAX"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return fmt.Errorf("DATANODE_VOLUME_MAX: %w", err)
+		}
+		opts.VolumeMax = n
+	}
+	st, rep, err := store.Open(dir, opts)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	if rep.TruncatedBytes > 0 {
+		log.Warn("쓰다 만 볼륨 꼬리를 잘라 냈다", "volume", rep.TruncatedVolume, "bytes", rep.TruncatedBytes)
+	}
+
+	srv := &http.Server{
+		Addr:              env("DATANODE_ADDR", ":8080"),
+		Handler:           server.New(st, token, log),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	errc := make(chan error, 1)
+	go func() { errc <- srv.ListenAndServe() }()
+	log.Info("datanode 기동", "addr", srv.Addr, "dir", dir)
+
+	select {
+	case err := <-errc:
+		return err
+	case <-ctx.Done():
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return srv.Shutdown(shutdownCtx)
+}
+
+func healthcheck() error {
+	addr := env("DATANODE_ADDR", ":8080")
+	if addr[0] == ':' {
+		addr = "127.0.0.1" + addr
+	}
+	c := http.Client{Timeout: 3 * time.Second}
+	res, err := c.Get("http://" + addr + "/health")
+	if err != nil {
+		return err
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("health %d", res.StatusCode)
+	}
+	return nil
+}
