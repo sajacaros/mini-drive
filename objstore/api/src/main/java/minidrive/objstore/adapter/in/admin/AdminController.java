@@ -1,6 +1,8 @@
 package minidrive.objstore.adapter.in.admin;
 
+import java.util.Map;
 import minidrive.objstore.application.port.in.GarbageCollectionUseCase;
+import minidrive.objstore.application.port.in.UploadExpiryUseCase;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -12,9 +14,16 @@ import org.springframework.web.bind.annotation.RestController;
 class AdminController {
 
     private final GarbageCollectionUseCase gc;
+    private final UploadExpiryUseCase uploadExpiry;
 
-    AdminController(GarbageCollectionUseCase gc) {
+    AdminController(GarbageCollectionUseCase gc, UploadExpiryUseCase uploadExpiry) {
         this.gc = gc;
+        this.uploadExpiry = uploadExpiry;
+    }
+
+    @PostMapping("/_objstore/expire-uploads")
+    Map<String, Integer> expireUploads() {
+        return Map.of("aborted", uploadExpiry.abortExpiredUploads());
     }
 
     @PostMapping("/_objstore/gc")

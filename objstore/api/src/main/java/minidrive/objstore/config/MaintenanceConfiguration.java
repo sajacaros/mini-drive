@@ -1,22 +1,23 @@
 package minidrive.objstore.config;
 
 import java.time.Duration;
-import minidrive.objstore.adapter.in.scheduler.GarbageCollectionScheduler;
+import minidrive.objstore.adapter.in.scheduler.MaintenanceScheduler;
 import minidrive.objstore.application.port.in.GarbageCollectionUseCase;
+import minidrive.objstore.application.port.in.UploadExpiryUseCase;
 import minidrive.objstore.domain.gc.GcPolicy;
+import minidrive.objstore.domain.multipart.UploadExpiryPolicy;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
-import org.springframework.scheduling.TaskScheduler;
 import org.springframework.scheduling.concurrent.SimpleAsyncTaskScheduler;
 
-/** 쓰레기 수집 정책과 주기 실행 배선. */
+/** 정비 작업(멀티파트 만료·쓰레기 수집)의 정책과 주기 실행 배선. */
 @Configuration
-class GarbageCollectionConfiguration {
+class MaintenanceConfiguration {
 
     /**
-     * @param enabled      주기 실행 여부(끄면 /_objstore/gc 로만 돈다)
+     * @param enabled      주기 실행 여부(끄면 /_objstore/* 로만 돈다)
      * @param interval     실행 간격
      * @param initialDelay 기동 후 첫 실행까지
      * @param grace        안 쓰인 blob 을 지우기까지 기다리는 시간(spec 9.1절)
@@ -32,17 +33,32 @@ class GarbageCollectionConfiguration {
         }
     }
 
+    /** @param expireAfter 시작한 지 이만큼 지나도 끝나지 않은 업로드는 중단한다 */
+    @ConfigurationProperties("objstore.multipart")
+    record MultipartProperties(Duration expireAfter) {
+
+        MultipartProperties {
+            expireAfter = expireAfter == null ? Duration.ofDays(7) : expireAfter;
+        }
+    }
+
     @Bean
     GcPolicy gcPolicy(GcProperties properties) {
         return new GcPolicy(properties.grace());
     }
 
     @Bean
+    UploadExpiryPolicy uploadExpiryPolicy(MultipartProperties properties) {
+        return new UploadExpiryPolicy(properties.expireAfter());
+    }
+
+    @Bean
     @ConditionalOnProperty(name = "objstore.gc.enabled", havingValue = "true", matchIfMissing = true)
-    GarbageCollectionScheduler garbageCollectionScheduler(GarbageCollectionUseCase gc, GcProperties properties) {
+    MaintenanceScheduler maintenanceScheduler(UploadExpiryUseCase uploadExpiry, GarbageCollectionUseCase gc,
+                                              GcProperties properties) {
         SimpleAsyncTaskScheduler scheduler = new SimpleAsyncTaskScheduler();
         scheduler.setVirtualThreads(true);
-        scheduler.setThreadNamePrefix("gc-");
-        return new GarbageCollectionScheduler(gc, scheduler, properties.initialDelay(), properties.interval());
+        scheduler.setThreadNamePrefix("maintenance-");
+        return new MaintenanceScheduler(uploadExpiry, gc, scheduler, properties.initialDelay(), properties.interval());
     }
 }

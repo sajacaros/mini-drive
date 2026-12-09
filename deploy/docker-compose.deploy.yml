@@ -255,6 +255,8 @@ services:
       # 쓰레기 수집(spec 9.1절): 주기와, 안 쓰인 blob 을 지우기까지 기다리는 유예 시간
       OBJSTORE_GC_INTERVAL: ${OBJSTORE_GC_INTERVAL:-1h}
       OBJSTORE_GC_GRACE: ${OBJSTORE_GC_GRACE:-24h}
+      # 시작한 지 이만큼 지나도 끝나지 않은 멀티파트 업로드는 중단(Mini Drive 재개 세션 24h 보다 길게)
+      OBJSTORE_MULTIPART_EXPIRE_AFTER: ${OBJSTORE_MULTIPART_EXPIRE_AFTER:-7d}
     depends_on:
       objectStorage-init:
         condition: service_completed_successfully
