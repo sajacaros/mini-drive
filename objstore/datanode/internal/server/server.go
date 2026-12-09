@@ -5,7 +5,11 @@
 //
 //	PUT    /blobs        주 노드로서 저장 → 201 {"blob_id","group","size","crc32c"}
 //	                     X-Objstore-Replicas 가 있으면 그 부 노드들에 같은 id 로 복제한 뒤 응답한다
-//	PUT    /blobs/{id}   부 노드로서 사본 저장(X-Blob-Crc32c 와 대조). 같은 사본이 있으면 그대로 201
+//	                     X-Objstore-Shards 가 있으면 4+2 소거 코드로 인코딩해 그 6노드에 조각을 흩는다(spec 10.9절)
+//	PUT    /blobs/{id}   부 노드로서 사본 저장(X-Blob-Crc32c 와 대조). 같은 사본이 있으면 그대로 201.
+//	                     ?shard=&logical_size= 가 있으면 소거 코드 조각으로 저장
+//	GET    /blobs/{id}   조각이면 X-Objstore-Shards 로 조각을 모아(필요하면 복원해) 원래 바이트를 준다.
+//	                     X-Objstore-Raw: 1 이면 이 노드의 조각 바이트 그대로
 //	GET    /blobs        그룹의 살아 있는 blob 목록(id 순, ?group=&after=&created_before=unix밀리초&limit=)
 //	GET    /blobs/{id}   200 또는 206(Range). 없으면 404
 //	HEAD   /blobs/{id}   GET 과 같은 헤더
@@ -28,6 +32,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sajacaros/mini-drive/objstore/datanode/internal/ecio"
 	"github.com/sajacaros/mini-drive/objstore/datanode/internal/store"
 )
 
@@ -38,11 +43,12 @@ type Server struct {
 	token      string
 	log        *slog.Logger
 	replicator *Replicator
+	ec         *erasureIO
 }
 
 // New 는 핸들러를 만든다. token 이 비어 있으면 인증을 하지 않는다(테스트용).
 func New(st *store.Store, token string, log *slog.Logger) http.Handler {
-	s := &Server{store: st, token: token, log: log, replicator: NewReplicator(token)}
+	s := &Server{store: st, token: token, log: log, replicator: NewReplicator(token), ec: newErasureIO()}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", s.health)
 	mux.HandleFunc("PUT /blobs", s.auth(s.put))
@@ -120,6 +126,10 @@ func (s *Server) put(w http.ResponseWriter, r *http.Request) {
 	if !requireLength(w, r) {
 		return
 	}
+	if shards := r.Header.Get(ShardsHeader); shards != "" {
+		s.putErasure(w, r, group, shards)
+		return
+	}
 	info, err := s.store.Put(group, r.Body, r.ContentLength)
 	if !s.storeOK(w, err) {
 		return
@@ -161,7 +171,12 @@ func (s *Server) putReplica(w http.ResponseWriter, r *http.Request) {
 		c := uint32(crc)
 		expected = &c
 	}
-	info, err := s.store.PutWithID(group, id, r.Body, r.ContentLength, expected)
+	shard, err := parseShard(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	info, err := s.store.PutWithID(group, id, r.Body, r.ContentLength, expected, shard)
 	if !s.storeOK(w, err) {
 		return
 	}
@@ -221,6 +236,10 @@ func (s *Server) get(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if b.Shard != nil && r.Header.Get(ecio.RawHeader) == "" {
+		s.getErasure(w, r, b) // 조각을 모아 원래 blob 으로 — b 는 거기서 닫는다
+		return
+	}
 	defer b.Close()
 	h := w.Header()
 	h.Set("Content-Type", "application/octet-stream")
@@ -261,10 +280,12 @@ func (s *Server) get(w http.ResponseWriter, r *http.Request) {
 }
 
 type listedBlob struct {
-	BlobID    string `json:"blob_id"`
-	Size      int64  `json:"size"`
-	CRC32C    uint32 `json:"crc32c"`
-	CreatedAt int64  `json:"created_at"`
+	BlobID      string `json:"blob_id"`
+	Size        int64  `json:"size"`
+	CRC32C      uint32 `json:"crc32c"`
+	CreatedAt   int64  `json:"created_at"`
+	Shard       *int   `json:"shard,omitempty"`        // 소거 코드 조각이면 조각 번호(Size 는 조각 크기)
+	LogicalSize *int64 `json:"logical_size,omitempty"` // 소거 코드 조각이면 원래 blob 크기
 }
 
 type listResponse struct {
@@ -299,8 +320,11 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 	}
 	out := listResponse{Blobs: make([]listedBlob, 0, len(blobs))}
 	for _, b := range blobs {
-		out.Blobs = append(out.Blobs, listedBlob{BlobID: b.ID.String(), Size: b.Size, CRC32C: b.CRC32C,
-			CreatedAt: b.CreatedAt.UnixMilli()})
+		item := listedBlob{BlobID: b.ID.String(), Size: b.Size, CRC32C: b.CRC32C, CreatedAt: b.CreatedAt.UnixMilli()}
+		if b.Shard != nil {
+			item.Shard, item.LogicalSize = &b.Shard.Index, &b.Shard.LogicalSize
+		}
+		out.Blobs = append(out.Blobs, item)
 	}
 	writeJSON(w, out)
 }

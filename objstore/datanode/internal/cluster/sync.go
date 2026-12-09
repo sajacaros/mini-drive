@@ -13,14 +13,22 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sajacaros/mini-drive/objstore/datanode/internal/ecio"
+	"github.com/sajacaros/mini-drive/objstore/datanode/internal/erasure"
 	"github.com/sajacaros/mini-drive/objstore/datanode/internal/store"
 )
 
 // SyncInstruction 은 배치 서비스의 재복제 지시다: Group 의 blob 을 Source(동기화된 구성원)에서 끌어와 채운다.
+// 소거 코드 그룹(Scheme "ec")이면 복사가 아니라 재구성이다: Members(조각 순서) 중 다른 조각들로 자기 조각(Shard)을 계산한다.
 type SyncInstruction struct {
-	Group  uint32 `json:"group"`
-	Source string `json:"source"`
+	Group   uint32   `json:"group"`
+	Source  string   `json:"source"`
+	Scheme  string   `json:"scheme,omitempty"`
+	Shard   int      `json:"shard,omitempty"`
+	Members []string `json:"members,omitempty"`
 }
+
+func (in SyncInstruction) erasure() bool { return in.Scheme == "ec" }
 
 // Syncer 는 배치 서비스의 지시(재복제·옛 그룹 정리)를 수행한다(spec/objstore-design.md 10.4절).
 //
@@ -37,6 +45,7 @@ type Syncer struct {
 }
 
 type syncJob struct {
+	in     SyncInstruction
 	source string
 	done   bool
 	failed bool
@@ -75,7 +84,7 @@ func (s *Syncer) Apply(ctx context.Context, reply HeartbeatReply) {
 			j.cancel()
 		}
 		jobCtx, cancel := context.WithCancel(ctx)
-		j = &syncJob{source: in.Source, cancel: cancel}
+		j = &syncJob{in: in, source: in.Source, cancel: cancel}
 		s.jobs[in.Group] = j
 		go s.run(jobCtx, in.Group, j)
 	}
@@ -103,7 +112,7 @@ func (s *Syncer) SyncedGroups() []uint32 {
 
 func (s *Syncer) run(ctx context.Context, group uint32, j *syncJob) {
 	started := time.Now()
-	copied, skipped, err := s.pull(ctx, group, j.source)
+	stats, err := s.pull(ctx, j.in)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if errors.Is(err, context.Canceled) {
@@ -115,45 +124,108 @@ func (s *Syncer) run(ctx context.Context, group uint32, j *syncJob) {
 		return
 	}
 	j.done = true
-	s.log.Info("재복제 완료", "group", group, "source", j.source, "copied", copied, "skipped", skipped,
+	s.log.Info("재복제 완료", "group", group, "scheme", schemeName(j.in), "source", j.source,
+		"copied", stats.copied, "skipped", stats.skipped,
+		"stored_bytes", stats.stored, "fetched_bytes", stats.fetched, // 복구 비용: 저장한 양 대비 읽어 온 양
 		"took", time.Since(started).Round(time.Millisecond).String())
 }
 
-type listedBlob struct {
-	BlobID string `json:"blob_id"`
-	Size   int64  `json:"size"`
-	CRC32C uint32 `json:"crc32c"`
+func schemeName(in SyncInstruction) string {
+	if in.erasure() {
+		return "ec"
+	}
+	return "replica"
 }
 
-func (s *Syncer) pull(ctx context.Context, group uint32, source string) (copied, skipped int, err error) {
+type listedBlob struct {
+	BlobID      string `json:"blob_id"`
+	Size        int64  `json:"size"`
+	CRC32C      uint32 `json:"crc32c"`
+	LogicalSize *int64 `json:"logical_size,omitempty"`
+}
+
+type syncStats struct {
+	copied, skipped int
+	stored, fetched int64
+}
+
+func (s *Syncer) pull(ctx context.Context, in SyncInstruction) (syncStats, error) {
+	var st syncStats
 	// 목록을 뽑는 순간까지 만들어진 모든 blob(생성 시각 제한 없음)
 	until := time.Now().Add(24 * time.Hour).UnixMilli()
 	after := ""
 	for {
-		page, err := s.list(ctx, source, group, after, until)
+		page, err := s.list(ctx, in.Source, in.Group, after, until)
 		if err != nil {
-			return copied, skipped, err
+			return st, err
 		}
 		if len(page) == 0 {
-			return copied, skipped, nil
+			return st, nil
 		}
 		for _, b := range page {
 			id, err := store.ParseBlobID(b.BlobID)
 			if err != nil {
-				return copied, skipped, err
+				return st, err
 			}
-			if have, ok, err := s.store.Lookup(id); err != nil {
-				return copied, skipped, err
-			} else if ok && have.Size == b.Size && have.CRC32C == b.CRC32C {
-				skipped++
+			if _, ok, err := s.store.Lookup(id); err != nil {
+				return st, err
+			} else if ok && (in.erasure() || s.sameCopy(id, b)) {
+				st.skipped++
 				continue
 			}
-			if err := s.copy(ctx, source, group, id, b); err != nil {
-				return copied, skipped, err
+			if in.erasure() {
+				err = s.rebuildShard(ctx, in, id, b, &st)
+			} else {
+				err = s.copy(ctx, in.Source, in.Group, id, b, &st)
 			}
-			copied++
+			if err != nil {
+				return st, err
+			}
+			st.copied++
 		}
 		after = page[len(page)-1].BlobID
+	}
+}
+
+func (s *Syncer) sameCopy(id store.BlobID, b listedBlob) bool {
+	have, ok, err := s.store.Lookup(id)
+	return err == nil && ok && have.Size == b.Size && have.CRC32C == b.CRC32C
+}
+
+// rebuildShard 는 다른 조각 4개의 같은 구간을 읽어 자기 조각을 계산해 저장한다(spec 10.9절).
+// 조각 하나(S 바이트)를 위해 4S 를 읽는다 — 복제의 재복제(S 를 읽음)보다 네 배 무겁다.
+func (s *Syncer) rebuildShard(ctx context.Context, in SyncInstruction, id store.BlobID, b listedBlob, st *syncStats) error {
+	if b.LogicalSize == nil {
+		return fmt.Errorf("blob %s: 출처 목록에 원래 크기가 없다(소거 코드 조각이 아니다)", id)
+	}
+	codec, err := erasure.New(4, 2)
+	if err != nil {
+		return err
+	}
+	shardSize := erasure.ShardSize(*b.LogicalSize, codec.DataShards())
+	fetch := countingFetcher(ecio.RemoteFetcher(s.client, s.token, id.String(), in.Members, -1, nil), &st.fetched)
+	rc, err := ecio.Reconstruct(ctx, codec, fetch, in.Shard, 0, shardSize)
+	if err != nil {
+		return fmt.Errorf("blob %s 조각 %d 재구성: %w", id, in.Shard, err)
+	}
+	defer rc.Close()
+	if _, err := s.store.PutWithID(in.Group, id, rc, shardSize, nil,
+		&store.Shard{Index: in.Shard, LogicalSize: *b.LogicalSize}); err != nil {
+		return fmt.Errorf("blob %s 조각 저장: %w", id, err)
+	}
+	st.stored += shardSize
+	return nil
+}
+
+// countingFetcher 는 읽어 온 바이트를 센다(복구 비용 측정).
+func countingFetcher(f ecio.Fetcher, total *int64) ecio.Fetcher {
+	return func(ctx context.Context, shard int, start, end int64) (io.ReadCloser, error) {
+		rc, err := f(ctx, shard, start, end)
+		if err != nil {
+			return nil, err
+		}
+		*total += end - start
+		return rc, nil
 	}
 }
 
@@ -173,7 +245,7 @@ func (s *Syncer) list(ctx context.Context, source string, group uint32, after st
 	return body.Blobs, nil
 }
 
-func (s *Syncer) copy(ctx context.Context, source string, group uint32, id store.BlobID, b listedBlob) error {
+func (s *Syncer) copy(ctx context.Context, source string, group uint32, id store.BlobID, b listedBlob, st *syncStats) error {
 	res, err := s.do(ctx, http.MethodGet, source+"/blobs/"+id.String())
 	if errors.Is(err, errGone) {
 		return nil // 목록을 뽑은 뒤 지워졌다 — 채울 필요가 없다
@@ -183,9 +255,11 @@ func (s *Syncer) copy(ctx context.Context, source string, group uint32, id store
 	}
 	defer res.Body.Close()
 	crc := b.CRC32C
-	if _, err := s.store.PutWithID(group, id, res.Body, b.Size, &crc); err != nil {
+	if _, err := s.store.PutWithID(group, id, res.Body, b.Size, &crc, nil); err != nil {
 		return fmt.Errorf("blob %s 저장: %w", id, err)
 	}
+	st.stored += b.Size
+	st.fetched += b.Size
 	return nil
 }
 

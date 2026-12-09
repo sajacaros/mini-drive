@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 type BlobMeta struct {
 	ID        BlobID
 	CRC32C    uint32
+	Shard     *Shard // 소거 코드 조각이면 있다. Size 는 조각 크기다
 	Size      int64
 	CreatedAt time.Time
 }
@@ -19,7 +21,7 @@ type BlobMeta struct {
 // List 는 그룹 group 의, 삭제되지 않았고 createdBefore 전에 만들어진 blob 을 id 순으로 after 다음부터
 // limit 개 준다. 막 만들어진 blob(메타데이터 커밋 전일 수 있다)을 빼려고 createdBefore 를 받는다.
 func (s *Store) List(group uint32, after string, createdBefore time.Time, limit int) ([]BlobMeta, error) {
-	rows, err := s.db.Query(`SELECT blob_id, length, crc32c, created_at FROM blobs
+	rows, err := s.db.Query(`SELECT blob_id, length, crc32c, created_at, shard_index, logical_size FROM blobs
 		WHERE group_id = ? AND deleted_at IS NULL AND blob_id > ? AND created_at < ? ORDER BY blob_id LIMIT ?`,
 		group, after, createdBefore.UnixMilli(), limit)
 	if err != nil {
@@ -31,9 +33,11 @@ func (s *Store) List(group uint32, after string, createdBefore time.Time, limit 
 		var id string
 		var meta BlobMeta
 		var created int64
-		if err := rows.Scan(&id, &meta.Size, &meta.CRC32C, &created); err != nil {
+		var shardIndex, logicalSize sql.NullInt64
+		if err := rows.Scan(&id, &meta.Size, &meta.CRC32C, &created, &shardIndex, &logicalSize); err != nil {
 			return nil, err
 		}
+		meta.Shard = shardFrom(shardIndex, logicalSize)
 		if meta.ID, err = ParseBlobID(id); err != nil {
 			return nil, err
 		}

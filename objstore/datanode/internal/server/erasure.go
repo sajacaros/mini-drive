@@ -1,0 +1,259 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/sajacaros/mini-drive/objstore/datanode/internal/ecio"
+	"github.com/sajacaros/mini-drive/objstore/datanode/internal/erasure"
+	"github.com/sajacaros/mini-drive/objstore/datanode/internal/store"
+)
+
+// ShardsHeader 는 소거 코드 그룹의 구성원 주소를 조각 순서로(쉼표 구분) 싣는다(spec 10.9절).
+// 주 노드에 보내는 PUT 이면 그 순서로 조각을 흩고, GET 이면 받은 노드가 조각을 모아(필요하면 복원해) 준다.
+const ShardsHeader = "X-Objstore-Shards"
+
+const encodeWindow = 1 << 20
+
+// erasureIO 는 소거 코드 읽기·쓰기에 쓰는 부호와 HTTP 클라이언트다.
+type erasureIO struct {
+	codec  *erasure.Codec
+	client *http.Client
+}
+
+func newErasureIO() *erasureIO {
+	codec, err := erasure.New(4, 2)
+	if err != nil {
+		panic(err)
+	}
+	return &erasureIO{codec: codec, client: &http.Client{Transport: &http.Transport{
+		ResponseHeaderTimeout: 5 * time.Minute, MaxIdleConnsPerHost: 16}}}
+}
+
+// putErasure 는 주 노드(조각 0)로서 blob 을 받아 4+2 로 인코딩해 6구성원에 흩는다.
+// 하나라도 실패하면 다 지우고 502 와 실패한 구성원을 알린다(복제와 같은 규칙).
+func (s *Server) putErasure(w http.ResponseWriter, r *http.Request, group uint32, header string) {
+	codec := s.ec.codec
+	urls, err := ecio.ParseShards(header, codec.TotalShards())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	spooled, err := s.store.Spool(r.Body, r.ContentLength)
+	if !s.storeOK(w, err) {
+		return
+	}
+	defer spooled.Close()
+
+	length := r.ContentLength
+	shardSize := erasure.ShardSize(length, codec.DataShards())
+	id := store.NewBlobID()
+	n := codec.TotalShards()
+
+	writers := make([]*io.PipeWriter, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		pr, pw := io.Pipe()
+		writers[i] = pw
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			shard := &store.Shard{Index: i, LogicalSize: length}
+			if i == 0 {
+				_, errs[i] = s.store.PutWithID(group, id, pr, shardSize, nil, shard)
+			} else {
+				errs[i] = s.sendShard(r.Context(), urls[i], group, id, shard, shardSize, pr)
+			}
+			pr.CloseWithError(fmt.Errorf("조각 %d 받는 쪽이 끝났다: %v", i, errs[i])) // 쓰는 쪽이 멈추지 않게
+		}()
+	}
+	feedErr := encodeInto(codec, spooled, length, shardSize, writers)
+	wg.Wait()
+
+	// 구성원 하나가 끊겨도 나머지에는 끝까지 보냈으므로 각 구성원의 결과가 그대로 믿을 만하다.
+	var failed []string
+	for i, err := range errs {
+		if err != nil {
+			failed = append(failed, urls[i])
+		}
+	}
+	if feedErr != nil || len(failed) > 0 {
+		// 모든 구성원에서 지운다(멱등). 성공한 구성원은 응답까지 마쳤으니 저장이 끝나 있어 확실히 지워진다.
+		s.store.Delete(id)
+		for i := 1; i < n; i++ {
+			s.replicator.deleteFrom(urls[i], id)
+		}
+		s.log.Error("소거 코드 쓰기 실패 — 조각을 지웠다", "blob", id.String(), "failed", failed, "err", feedErr)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadGateway)
+		json.NewEncoder(w).Encode(map[string]any{"error": fmt.Sprintf("소거 코드 쓰기 실패: %v", feedErr), "failed_replicas": failed})
+		return
+	}
+	writeCreated(w, store.BlobInfo{ID: id, Group: group, Size: length, CRC32C: spooled.CRC})
+}
+
+// encodeInto 는 받아 둔 blob 을 window 씩 읽어 데이터 조각 4개(연속 구간)와 패리티 2개를 만들어 각 writer 로 흘린다.
+// blob 끝을 넘는 자리는 0 으로 채운다.
+//
+// 받는 쪽 하나가 끊겨도 나머지에는 끝까지 보낸다. 중간에 모두 끊으면, 이미 조각을 다 받은 구성원이 저장을
+// 마치기 전에 정리(DELETE)가 먼저 도착해 조각이 남는 경합이 생긴다(테스트로 확인). 원본을 못 읽으면 모두 끊는다.
+func encodeInto(codec *erasure.Codec, src io.ReaderAt, length, shardSize int64, writers []*io.PipeWriter) error {
+	k, n := codec.DataShards(), codec.TotalShards()
+	broken := make([]bool, n)
+	data := make([][]byte, k)
+	parity := make([][]byte, n-k)
+	for p := int64(0); p < shardSize; p += encodeWindow {
+		w := min(int64(encodeWindow), shardSize-p)
+		for i := 0; i < k; i++ {
+			data[i] = make([]byte, w)
+			at := int64(i)*shardSize + p
+			if avail := length - at; avail > 0 {
+				if _, err := src.ReadAt(data[i][:min(w, avail)], at); err != nil && err != io.EOF {
+					for _, wr := range writers {
+						wr.CloseWithError(err)
+					}
+					return err
+				}
+			}
+		}
+		for j := range parity {
+			parity[j] = make([]byte, w)
+		}
+		codec.Encode(data, parity)
+		for i, buf := range append(append([][]byte{}, data...), parity...) {
+			if !broken[i] {
+				if _, err := writers[i].Write(buf); err != nil {
+					broken[i] = true // 받는 쪽이 끝났다. 그 결과(오류)는 errs 에 남는다
+				}
+			}
+		}
+	}
+	for _, wr := range writers {
+		wr.Close()
+	}
+	return nil
+}
+
+func (s *Server) sendShard(ctx context.Context, base string, group uint32, id store.BlobID, shard *store.Shard,
+	size int64, body io.Reader) error {
+	url := fmt.Sprintf("%s/blobs/%s?group=%d&shard=%d&logical_size=%d", strings.TrimRight(base, "/"), id, group,
+		shard.Index, shard.LogicalSize)
+	if size == 0 {
+		// 길이 0 에 본문이 nil 이 아니면 net/http 는 길이를 모르는 것으로 보고 chunked 로 보낸다(데이터 노드는 411)
+		body = http.NoBody
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, body)
+	if err != nil {
+		return err
+	}
+	req.ContentLength = size
+	req.Header.Set(TokenHeader, s.token)
+	res, err := s.ec.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusCreated {
+		msg, _ := io.ReadAll(io.LimitReader(res.Body, 256))
+		return fmt.Errorf("%s: 조각 저장 %d %s", base, res.StatusCode, msg)
+	}
+	return nil
+}
+
+// getErasure 는 이 노드가 가진 조각의 blob 을 원래 바이트로 돌려준다(코디네이터). 요청 범위에 걸친 데이터 조각을
+// 차례로 읽고, 조각 주인에게 닿지 못하면 다른 조각들로 복원한다.
+func (s *Server) getErasure(w http.ResponseWriter, r *http.Request, b *store.Blob) {
+	codec := s.ec.codec
+	urls, err := ecio.ParseShards(r.Header.Get(ShardsHeader), codec.TotalShards())
+	if err != nil {
+		b.Close()
+		writeError(w, http.StatusBadRequest, "소거 코드 blob 은 "+ShardsHeader+" 가 필요하다: "+err.Error())
+		return
+	}
+	id, self, length := b.ID, b.Shard.Index, b.Shard.LogicalSize
+	b.Close() // 메타데이터만 필요했다. 조각은 Fetcher 가 필요할 때 연다
+	shardSize := erasure.ShardSize(length, codec.DataShards())
+
+	start, end, partial, err := parseRange(r.Header.Get("Range"), length)
+	h := w.Header()
+	h.Set("Content-Type", "application/octet-stream")
+	h.Set("Accept-Ranges", "bytes")
+	if err != nil {
+		h.Set("Content-Range", fmt.Sprintf("bytes */%d", length))
+		writeError(w, http.StatusRequestedRangeNotSatisfiable, err.Error())
+		return
+	}
+	h.Set("Content-Length", strconv.FormatInt(end-start, 10))
+	status := http.StatusOK
+	if partial {
+		h.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end-1, length))
+		status = http.StatusPartialContent
+	}
+	w.WriteHeader(status)
+	if r.Method == http.MethodHead {
+		return
+	}
+
+	fetch := ecio.RemoteFetcher(s.ec.client, s.token, id.String(), urls, self, s.localShard(id))
+	for i := 0; i < codec.DataShards(); i++ {
+		lo := int64(i) * shardSize
+		hi := min(lo+shardSize, length)
+		a, z := max(start, lo), min(end, hi)
+		if a >= z {
+			continue
+		}
+		rc, err := ecio.ReadShard(r.Context(), codec, fetch, i, a-lo, z-lo)
+		if err != nil {
+			s.log.Error("소거 코드 읽기 실패", "blob", id.String(), "shard", i, "err", err)
+			panic(http.ErrAbortHandler) // 헤더가 나갔다 — 연결을 끊어 잘린 응답임을 알린다
+		}
+		_, err = io.Copy(w, rc)
+		rc.Close()
+		if err != nil {
+			panic(http.ErrAbortHandler)
+		}
+	}
+}
+
+// localShard 는 이 노드가 가진 조각을 여는 Fetcher 다.
+func (s *Server) localShard(id store.BlobID) ecio.Fetcher {
+	return func(ctx context.Context, shard int, start, end int64) (io.ReadCloser, error) {
+		b, err := s.store.Get(id)
+		if err != nil {
+			return nil, err
+		}
+		return readCloser{Reader: b.Range(start, end), close: b.Close}, nil
+	}
+}
+
+type readCloser struct {
+	io.Reader
+	close func()
+}
+
+func (r readCloser) Close() error {
+	r.close()
+	return nil
+}
+
+// parseShard 는 조각 사본 PUT 의 ?shard=&logical_size= 를 읽는다. 없으면 통째 blob(nil).
+func parseShard(r *http.Request) (*store.Shard, error) {
+	q := r.URL.Query()
+	if q.Get("shard") == "" {
+		return nil, nil
+	}
+	index, err1 := strconv.Atoi(q.Get("shard"))
+	logical, err2 := strconv.ParseInt(q.Get("logical_size"), 10, 64)
+	if err1 != nil || err2 != nil || index < 0 || logical < 0 {
+		return nil, fmt.Errorf("shard·logical_size 가 올바르지 않다")
+	}
+	return &store.Shard{Index: index, LogicalSize: logical}, nil
+}

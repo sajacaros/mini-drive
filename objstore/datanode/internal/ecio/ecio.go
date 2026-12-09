@@ -1,0 +1,139 @@
+// Package ecio 는 소거 코드 조각의 읽기·복원이다(spec/objstore-design.md 10.9절).
+//
+// 조각은 데이터 노드마다 하나씩 흩어져 있다. 조각 i 의 [start, end) 를 읽을 때 주인에게서 바로 읽고,
+// 주인에게 닿지 못하면 다른 조각들의 같은 위치를 읽어 복원한다. 읽기(코디네이터)와 재복제(대체 구성원)가 같이 쓴다.
+package ecio
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+
+	"github.com/sajacaros/mini-drive/objstore/datanode/internal/erasure"
+)
+
+// RawHeader 가 붙은 GET 은 소거 코드 조각을 복원·조립하지 않고 이 노드가 가진 조각 바이트 그대로 준다.
+const RawHeader = "X-Objstore-Raw"
+
+// Fetcher 는 조각 shard 의 [start, end) 를 여는 함수다(로컬이거나 원격). 닿지 못하면 오류.
+type Fetcher func(ctx context.Context, shard int, start, end int64) (io.ReadCloser, error)
+
+// window 는 복원할 때 한 번에 다루는 조각 구간 크기다.
+const window = 1 << 20
+
+// ReadShard 는 조각 i 의 [start, end) 를 준다. 주인에게서 바로 읽고, 실패하면 복원한다.
+func ReadShard(ctx context.Context, codec *erasure.Codec, fetch Fetcher, i int, start, end int64) (io.ReadCloser, error) {
+	if end <= start {
+		return io.NopCloser(strings.NewReader("")), nil
+	}
+	if direct, err := fetch(ctx, i, start, end); err == nil {
+		return direct, nil
+	}
+	return Reconstruct(ctx, codec, fetch, i, start, end)
+}
+
+// Reconstruct 는 조각 i 를 빼고 나머지 중 k 개의 같은 구간을 읽어 조각 i 의 [start, end) 를 복원한다.
+// 구간을 window 씩 끊어 복원하므로 큰 조각도 메모리를 조금만 쓴다.
+func Reconstruct(ctx context.Context, codec *erasure.Codec, fetch Fetcher, i int, start, end int64) (io.ReadCloser, error) {
+	n, k := codec.TotalShards(), codec.DataShards()
+	sources := make([]io.ReadCloser, n)
+	opened := 0
+	var errs []error
+	for j := 0; j < n && opened < k; j++ {
+		if j == i {
+			continue
+		}
+		rc, err := fetch(ctx, j, start, end)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("조각 %d: %w", j, err))
+			continue
+		}
+		sources[j] = rc
+		opened++
+	}
+	if opened < k {
+		closeAll(sources)
+		return nil, fmt.Errorf("조각 %d 를 복원할 조각이 %d 개뿐이다: %w", i, opened, errors.Join(errs...))
+	}
+
+	pr, pw := io.Pipe()
+	go func() {
+		defer closeAll(sources)
+		buffers := make([][]byte, n)
+		present := make([]bool, n)
+		for p := start; p < end; p += window {
+			w := min(int64(window), end-p)
+			for j := range buffers {
+				buffers[j] = make([]byte, w)
+				present[j] = false
+				if sources[j] != nil {
+					if _, err := io.ReadFull(sources[j], buffers[j]); err != nil {
+						pw.CloseWithError(fmt.Errorf("조각 %d 읽기: %w", j, err))
+						return
+					}
+					present[j] = true
+				}
+			}
+			if err := codec.Reconstruct(buffers, present); err != nil {
+				pw.CloseWithError(err)
+				return
+			}
+			if _, err := pw.Write(buffers[i]); err != nil {
+				return // 읽는 쪽이 그만뒀다
+			}
+		}
+		pw.Close()
+	}()
+	return pr, nil
+}
+
+func closeAll(rs []io.ReadCloser) {
+	for _, r := range rs {
+		if r != nil {
+			r.Close()
+		}
+	}
+}
+
+// RemoteFetcher 는 조각 순서대로 늘어선 노드 주소 urls 에서 조각을 읽는 Fetcher 를 만든다.
+// self 번째 조각은 local 로 읽는다(자기 자신에게 HTTP 를 보내지 않는다).
+func RemoteFetcher(client *http.Client, token, blobID string, urls []string, self int, local Fetcher) Fetcher {
+	return func(ctx context.Context, shard int, start, end int64) (io.ReadCloser, error) {
+		if shard == self && local != nil {
+			return local(ctx, shard, start, end)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(urls[shard], "/")+"/blobs/"+blobID, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("X-Objstore-Token", token)
+		req.Header.Set(RawHeader, "1")
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end-1))
+		res, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if res.StatusCode != http.StatusPartialContent && res.StatusCode != http.StatusOK {
+			res.Body.Close()
+			return nil, fmt.Errorf("%s: 조각 %d 읽기 %d", urls[shard], shard, res.StatusCode)
+		}
+		return res.Body, nil
+	}
+}
+
+// ParseShards 는 쉼표로 구분한 노드 주소 목록(조각 순서)을 읽는다.
+func ParseShards(header string, want int) ([]string, error) {
+	var urls []string
+	for _, part := range strings.Split(header, ",") {
+		if p := strings.TrimSpace(part); p != "" {
+			urls = append(urls, p)
+		}
+	}
+	if len(urls) != want {
+		return nil, fmt.Errorf("조각 노드 주소가 %d 개여야 한다(받은 것 %d)", want, len(urls))
+	}
+	return urls, nil
+}
