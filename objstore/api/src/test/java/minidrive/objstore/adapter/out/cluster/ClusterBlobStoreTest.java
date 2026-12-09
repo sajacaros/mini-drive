@@ -67,6 +67,8 @@ class ClusterBlobStoreTest {
             "http://c|2", List.of(listed("20000000-0000-0000-0000-000000000001"),
                     listed("20000000-0000-0000-0000-000000000002")));
 
+    private final Map<String, List<DataNodeClient.Listed>> listings2 = new java.util.HashMap<>();
+
     private static DataNodeClient.Listed listed(String uuid) {
         return new DataNodeClient.Listed(uuid, 1, 0);
     }
@@ -91,7 +93,10 @@ class ClusterBlobStoreTest {
 
         @Override
         List<Listed> list(String node, int group, String after, Instant createdBefore, int limit) {
-            return listings.getOrDefault(node + "|" + group, List.of()).stream()
+            if (downNodes.contains(node)) {
+                throw new NodeUnavailableException(node + " 다운", null);
+            }
+            return listings2.getOrDefault(node + "|" + group, listings.getOrDefault(node + "|" + group, List.of())).stream()
                     .filter(l -> l.blobId().compareTo(after) > 0)
                     .limit(limit)
                     .toList();
@@ -166,6 +171,19 @@ class ClusterBlobStoreTest {
         List<StoredBlob> rest = store.list(Optional.of(first.getLast().id()), Instant.now(), 10);
         assertThat(rest).extracting(b -> b.id().toString()).containsExactly("20000000-0000-0000-0000-000000000002");
         assertThat(rest.getFirst().id().group()).isEqualTo(2);
+    }
+
+    @Test
+    void 목록은_동기화된_구성원_모두를_합쳐_놓친_삭제의_사본까지_찾는다() {
+        // 그룹 2 의 d 는 잠깐 내려가 있던 동안 삭제를 놓쳐 c 에 없는 사본(…9)을 갖고 있다
+        listings2.put("http://d|2", List.of(listed("20000000-0000-0000-0000-000000000001"),
+                listed("20000000-0000-0000-0000-000000000009")));
+        downNodes.add("http://e");
+        List<StoredBlob> group2 = store.list(Optional.of(new BlobId(2, UUID.fromString("00000000-0000-0000-0000-000000000000"))),
+                Instant.now(), 10);
+        assertThat(group2).extracting(b -> b.id().toString()).containsExactly(
+                "20000000-0000-0000-0000-000000000001", "20000000-0000-0000-0000-000000000002",
+                "20000000-0000-0000-0000-000000000009");
     }
 
     @Test

@@ -231,6 +231,8 @@ services:
       PLACEMENT_TOKEN: ${OBJSTORE_DATANODE_TOKEN:?deploy/.env 에 OBJSTORE_DATANODE_TOKEN 을 넣는다}
       PLACEMENT_REPLICAS: ${PLACEMENT_REPLICAS:-3}
       PLACEMENT_GROUPS: ${PLACEMENT_GROUPS:-4}
+      # 이만큼 다운인 구성원은 다른 노드로 대체하고 재복제한다(spec 10.4절). 재기동·배포로 잠깐 내려간 노드는 대체하지 않는다
+      PLACEMENT_REPLACE_AFTER: ${PLACEMENT_REPLACE_AFTER:-5m}
     volumes:
       - objstore_placement:/data
     healthcheck:

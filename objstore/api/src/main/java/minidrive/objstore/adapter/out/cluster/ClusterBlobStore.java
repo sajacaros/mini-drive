@@ -5,6 +5,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.TreeMap;
 import java.util.UUID;
 import minidrive.objstore.adapter.out.cluster.ClusterMap.GroupView;
 import minidrive.objstore.adapter.out.cluster.ClusterMap.MemberView;
@@ -84,16 +85,18 @@ class ClusterBlobStore implements BlobStore {
         return map.refresh().hasWritableGroup();
     }
 
-    /** 그룹 id 순, 그룹 안에서는 UUID 순. 그룹마다 동기화된 구성원 하나에서 읽는다. */
+    /**
+     * 그룹 id 순, 그룹 안에서는 UUID 순. 그룹마다 동기화된 구성원 <b>모두</b>의 목록을 합친다 — 잠깐 내려갔던
+     * 구성원은 그동안의 삭제를 놓쳐 남들에게 없는 사본을 갖고 있을 수 있고, 쓰레기 수집이 그것까지 찾아 지우게
+     * 하려는 것이다(삭제는 모든 구성원에 간다). 닿지 않는 구성원은 건너뛰되, 하나도 닿지 않으면 실패한다.
+     */
     @Override
     public List<StoredBlob> list(Optional<BlobId> after, Instant createdBefore, int limit) {
         List<StoredBlob> out = new ArrayList<>();
         int fromGroup = after.map(BlobId::group).orElse(1);
         for (GroupView group : map.current().groupsFrom(fromGroup).toList()) {
             String afterUuid = after.filter(a -> a.group() == group.id()).map(BlobId::toString).orElse("");
-            String node = group.readable().stream().findFirst().map(MemberView::url)
-                    .orElseThrow(() -> unavailable("그룹 %d 에 읽을 수 있는 구성원이 없다".formatted(group.id()), null));
-            for (DataNodeClient.Listed blob : nodes.list(node, group.id(), afterUuid, createdBefore, limit - out.size())) {
+            for (DataNodeClient.Listed blob : unionOfMembers(group, afterUuid, createdBefore, limit - out.size())) {
                 out.add(new StoredBlob(new BlobId(group.id(), UUID.fromString(blob.blobId())), blob.size(),
                         Instant.ofEpochMilli(blob.createdAt())));
             }
@@ -102,6 +105,25 @@ class ClusterBlobStore implements BlobStore {
             }
         }
         return out;
+    }
+
+    /** 구성원마다 같은 위치부터 limit 개씩 받아 UUID 순으로 합치고 앞의 limit 개만 남긴다. */
+    private List<DataNodeClient.Listed> unionOfMembers(GroupView group, String afterUuid, Instant createdBefore, int limit) {
+        TreeMap<String, DataNodeClient.Listed> merged = new TreeMap<>();
+        boolean anyReached = false;
+        for (MemberView member : group.readable()) {
+            try {
+                nodes.list(member.url(), group.id(), afterUuid, createdBefore, limit)
+                        .forEach(blob -> merged.putIfAbsent(blob.blobId(), blob));
+                anyReached = true;
+            } catch (NodeUnavailableException e) {
+                log.warn("구성원 {} 의 목록을 받지 못해 건너뛴다: {}", member.nodeId(), e.getMessage());
+            }
+        }
+        if (!anyReached) {
+            throw unavailable("그룹 %d 의 어느 구성원에서도 목록을 받지 못했다".formatted(group.id()), null);
+        }
+        return merged.values().stream().limit(limit).toList();
     }
 
     private GroupView groupOf(int id) {
