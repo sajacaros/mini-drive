@@ -29,12 +29,14 @@ type Heartbeat struct {
 	Zone          string         `json:"zone"`
 	CapacityBytes uint64         `json:"capacity_bytes"`
 	FreeBytes     uint64         `json:"free_bytes"`
-	Groups        map[string]int `json:"groups"` // 그룹 id → 살아 있는 blob 수
+	Groups        map[string]int `json:"groups"`        // 그룹 id → 살아 있는 blob 수
+	SyncedGroups  []uint32       `json:"synced_groups"` // 재복제를 다 마친 그룹
 }
 
-// HeartbeatReply 는 배치 서비스의 지시다. DropGroups 는 이 노드가 더는 구성원이 아닌 그룹(3-2).
+// HeartbeatReply 는 배치 서비스의 지시다. DropGroups 는 이 노드가 더는 구성원이 아닌 그룹, Sync 는 채울 그룹.
 type HeartbeatReply struct {
-	DropGroups []uint32 `json:"drop_groups"`
+	DropGroups []uint32          `json:"drop_groups"`
+	Sync       []SyncInstruction `json:"sync"`
 }
 
 // Reporter 는 주기적으로 하트비트를 보낸다.
@@ -46,13 +48,13 @@ type Reporter struct {
 	store     *store.Store
 	client    *http.Client
 	log       *slog.Logger
-	onReply   func(HeartbeatReply)
+	syncer    *Syncer
 }
 
 func NewReporter(identity Identity, placementURL, token, dataDir string, st *store.Store, log *slog.Logger,
-	onReply func(HeartbeatReply)) *Reporter {
+	syncer *Syncer) *Reporter {
 	return &Reporter{identity: identity, placement: placementURL, token: token, dataDir: dataDir, store: st,
-		client: &http.Client{Timeout: 5 * time.Second}, log: log, onReply: onReply}
+		client: &http.Client{Timeout: 5 * time.Second}, log: log, syncer: syncer}
 }
 
 // Run 은 ctx 가 끝날 때까지 interval 마다 하트비트를 보낸다. 첫 하트비트는 바로 보낸다.
@@ -95,8 +97,8 @@ func (r *Reporter) beat(ctx context.Context) error {
 	if err := json.NewDecoder(res.Body).Decode(&reply); err != nil {
 		return err
 	}
-	if r.onReply != nil {
-		r.onReply(reply)
+	if r.syncer != nil {
+		r.syncer.Apply(ctx, reply)
 	}
 	return nil
 }
@@ -114,10 +116,15 @@ func (r *Reporter) snapshot() (Heartbeat, error) {
 	if err := syscall.Statfs(r.dataDir, &fs); err != nil {
 		return Heartbeat{}, err
 	}
-	return Heartbeat{
+	hb := Heartbeat{
 		ID: r.identity.ID, URL: r.identity.URL, Zone: r.identity.Zone,
 		CapacityBytes: fs.Blocks * uint64(fs.Bsize),
 		FreeBytes:     fs.Bavail * uint64(fs.Bsize),
 		Groups:        groups,
-	}, nil
+		SyncedGroups:  []uint32{},
+	}
+	if r.syncer != nil {
+		hb.SyncedGroups = r.syncer.SyncedGroups()
+	}
+	return hb, nil
 }

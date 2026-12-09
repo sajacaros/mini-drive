@@ -533,6 +533,48 @@ func (c *crcReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// Lookup 은 살아 있고 손상되지 않은 사본이 있는지와 그 크기·CRC 를 본다(재복제가 이미 가진 blob 을 건너뛸 때).
+func (s *Store) Lookup(id BlobID) (BlobMeta, bool, error) {
+	meta := BlobMeta{ID: id}
+	err := s.db.QueryRow(`SELECT length, crc32c FROM blobs WHERE blob_id = ? AND deleted_at IS NULL AND corrupt_at IS NULL`,
+		id.String()).Scan(&meta.Size, &meta.CRC32C)
+	if errors.Is(err, sql.ErrNoRows) {
+		return meta, false, nil
+	}
+	return meta, err == nil, err
+}
+
+// DropGroup 은 그룹의 모든 blob 에 삭제 표시를 한다. 이 노드가 그 그룹의 구성원에서 대체된 뒤에 쓴다
+// (spec 10.4절). 표시한 수를 돌려준다.
+//
+// 공간은 압축이 회수하는데, 압축은 봉인된 볼륨만 다룬다. 그룹 하나는 한꺼번에 생긴 큰 쓰레기이므로 쓰기 볼륨에
+// 지운 사본이 있으면 지금 봉인해 다음 압축이 회수하게 한다(안 그러면 쓰기 볼륨이 찰 때까지 남는다).
+func (s *Store) DropGroup(group uint32) (int64, error) {
+	res, err := s.db.Exec(`UPDATE blobs SET deleted_at = ? WHERE group_id = ? AND deleted_at IS NULL`,
+		time.Now().UnixMilli(), group)
+	if err != nil {
+		return 0, err
+	}
+	dropped, err := res.RowsAffected()
+	if err != nil || dropped == 0 {
+		return dropped, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.active == nil || s.active.size == 0 {
+		return dropped, nil
+	}
+	var inActive int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM blobs WHERE volume_id = ? AND group_id = ? AND deleted_at IS NOT NULL`,
+		s.active.id, group).Scan(&inActive); err != nil {
+		return dropped, err
+	}
+	if inActive > 0 {
+		return dropped, s.rollover()
+	}
+	return dropped, nil
+}
+
 // Delete 는 blob 에 삭제 표시를 한다. 없어도 오류가 아니다. 공간은 2차 GC 가 회수한다.
 func (s *Store) Delete(id BlobID) error {
 	_, err := s.db.Exec(`UPDATE blobs SET deleted_at = ? WHERE blob_id = ? AND deleted_at IS NULL`,

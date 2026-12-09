@@ -230,7 +230,7 @@ func startHeartbeat(ctx context.Context, log *slog.Logger, st *store.Store, dir,
 	if err != nil {
 		return fmt.Errorf("DATANODE_HEARTBEAT_INTERVAL: %w", err)
 	}
-	reporter := cluster.NewReporter(identity, placement, token, dir, st, log, nil)
+	reporter := cluster.NewReporter(identity, placement, token, dir, st, log, cluster.NewSyncer(st, token, log))
 	go reporter.Run(ctx, interval)
 	log.Info("하트비트 시작", "placement", placement, "id", identity.ID, "zone", identity.Zone)
 	return nil

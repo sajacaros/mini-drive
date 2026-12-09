@@ -13,7 +13,7 @@ const TokenHeader = "X-Objstore-Token"
 
 // Handler 는 배치 서비스 HTTP API 다. 호출자는 데이터 노드(하트비트)와 API 서비스(맵·배정)다.
 //
-//	POST /heartbeat   데이터 노드 상태 → {"drop_groups":[...]}
+//	POST /heartbeat   데이터 노드 상태 → {"drop_groups":[...], "sync":[{"group","source"}]}
 //	GET  /cluster     클러스터 맵(그룹·구성원·노드)
 //	POST /assign      쓸 그룹 → {"group","primary","replicas"}. 없으면 503
 //	POST /suspect     {"urls":[...]} 데이터 경로가 닿지 못한 노드 — 다음 하트비트까지 쓰기 배정에서 뺀다
@@ -52,6 +52,7 @@ type heartbeatRequest struct {
 	CapacityBytes uint64         `json:"capacity_bytes"`
 	FreeBytes     uint64         `json:"free_bytes"`
 	Groups        map[string]int `json:"groups"`
+	SyncedGroups  []uint32       `json:"synced_groups"`
 }
 
 func (h *handler) heartbeat(w http.ResponseWriter, r *http.Request) {
@@ -69,17 +70,14 @@ func (h *handler) heartbeat(w http.ResponseWriter, r *http.Request) {
 		}
 		groups[uint32(g)] = v
 	}
-	drop, err := h.s.Heartbeat(HeartbeatReport{ID: req.ID, URL: req.URL, Zone: req.Zone,
-		CapacityBytes: req.CapacityBytes, FreeBytes: req.FreeBytes, Groups: groups})
+	reply, err := h.s.Heartbeat(HeartbeatReport{ID: req.ID, URL: req.URL, Zone: req.Zone,
+		CapacityBytes: req.CapacityBytes, FreeBytes: req.FreeBytes, Groups: groups, SyncedGroups: req.SyncedGroups})
 	if err != nil {
 		h.log.Error("하트비트 처리 실패", "node", req.ID, "err", err)
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if drop == nil {
-		drop = []uint32{}
-	}
-	writeJSON(w, map[string][]uint32{"drop_groups": drop})
+	writeJSON(w, reply)
 }
 
 func (h *handler) assign(w http.ResponseWriter, r *http.Request) {

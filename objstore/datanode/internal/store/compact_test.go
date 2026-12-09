@@ -212,3 +212,30 @@ func TestOrphanVolumeFileRemovedOnOpen(t *testing.T) {
 		}
 	}
 }
+
+func TestDroppedGroupIsReclaimedEvenFromWriteVolume(t *testing.T) {
+	s := openT(t, t.TempDir(), Options{})
+	for i := 0; i < 5; i++ {
+		s.Put(7, bytes.NewReader(randBytes(t, 10_000)), 10_000)
+	}
+	keep, data := randBytes(t, 3000), []byte(nil)
+	info, _ := s.Put(8, bytes.NewReader(keep), 3000)
+	data = keep
+	if n, err := s.DropGroup(7); err != nil || n != 5 {
+		t.Fatalf("%d %v", n, err)
+	}
+	before, _ := s.Stats()
+	if before.SealedVolumes != 1 {
+		t.Fatalf("지운 그룹이 있는 쓰기 볼륨을 봉인해야 한다 %+v", before)
+	}
+	if _, err := s.Compact(0.5); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := s.Stats()
+	if after.Bytes >= before.Bytes/2 || after.DeletedBlobs != 0 {
+		t.Fatalf("회수 안 됨 %+v → %+v", before, after)
+	}
+	if got := readAll(t, s, info.ID); !bytes.Equal(got, data) {
+		t.Fatal("남은 그룹의 blob 이 상했다")
+	}
+}
