@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -48,9 +49,9 @@ func RebuildIndex(dir string) (RebuildReport, error) {
 		if err != nil {
 			return rep, err
 		}
-		end, blobs, corrupt, tail, err := scanVolume(volumePath(dir, vid), func(id BlobID, off, length int64, crc uint32) error {
-			_, err := tx.Exec(`INSERT OR REPLACE INTO blobs(blob_id, volume_id, offset, length, crc32c, created_at) VALUES (?,?,?,?,?,?)`,
-				id.String(), vid, off, length, crc, now)
+		end, blobs, corrupt, tail, err := scanVolume(volumePath(dir, vid), func(h needleHeader, off int64, crc uint32) error {
+			_, err := tx.Exec(`INSERT OR REPLACE INTO blobs(blob_id, group_id, format, volume_id, offset, length, crc32c, created_at)
+				VALUES (?,?,?,?,?,?,?,?)`, h.id.String(), h.group, h.format, vid, off, h.length, crc, now)
 			return err
 		})
 		if err != nil {
@@ -99,7 +100,7 @@ func listVolumes(dir string) ([]uint32, error) {
 
 // scanVolume 은 needle 을 차례로 읽어 온전한 것마다 fn 을 부른다. 반환하는 end 는 마지막으로 온전히
 // 읽힌 needle 의 끝(체크섬이 틀린 needle 도 길이는 믿을 수 있으면 건너뛰고 계속 읽는다).
-func scanVolume(path string, fn func(id BlobID, off, length int64, crc uint32) error) (end int64, blobs, corrupt int, tail int64, err error) {
+func scanVolume(path string, fn func(h needleHeader, off int64, crc uint32) error) (end int64, blobs, corrupt int, tail int64, err error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return 0, 0, 0, 0, err
@@ -110,34 +111,33 @@ func scanVolume(path string, fn func(id BlobID, off, length int64, crc uint32) e
 		return 0, 0, 0, 0, err
 	}
 	fileSize := st.Size()
-	hdr := make([]byte, needleHeaderSize)
+	hdr := make([]byte, maxHeaderSize)
 	footer := make([]byte, needleFooterSize)
 	var off int64
 	for off < fileSize {
-		if _, err := f.ReadAt(hdr, off); err != nil {
-			break
-		}
-		id, length, herr := decodeHeader(hdr)
-		if herr != nil || off+needleSize(length) > fileSize {
+		// 끝 근처의 v1 needle 은 maxHeaderSize 를 다 못 읽을 수 있다 — 읽은 만큼으로 판정한다.
+		read, _ := f.ReadAt(hdr, off)
+		h, herr := decodeHeader(hdr[:read])
+		if herr != nil || off+needleSize(h.format, h.length) > fileSize {
 			break // 쓰다 만 꼬리
 		}
-		h := crc32.New(crcTable)
-		if _, err := io.Copy(h, io.NewSectionReader(f, dataOffset(off), length)); err != nil {
+		sum := crc32.New(crcTable)
+		if _, err := io.Copy(sum, io.NewSectionReader(f, dataOffset(h.format, off), h.length)); err != nil {
 			return 0, 0, 0, 0, err
 		}
-		if _, err := f.ReadAt(footer, dataOffset(off)+length); err != nil {
+		if _, err := f.ReadAt(footer, dataOffset(h.format, off)+h.length); err != nil {
 			break
 		}
-		stored := uint32(footer[0])<<24 | uint32(footer[1])<<16 | uint32(footer[2])<<8 | uint32(footer[3])
-		if stored == h.Sum32() {
-			if err := fn(id, off, length, stored); err != nil {
+		stored := binary.BigEndian.Uint32(footer)
+		if stored == sum.Sum32() {
+			if err := fn(h, off, stored); err != nil {
 				return 0, 0, 0, 0, err
 			}
 			blobs++
 		} else {
 			corrupt++
 		}
-		off += needleSize(length)
+		off += needleSize(h.format, h.length)
 	}
 	return off, blobs, corrupt, fileSize - off, nil
 }

@@ -8,19 +8,20 @@ import (
 	"time"
 )
 
-// BlobMeta 는 목록에 나오는 blob 요약이다. 쓰레기 수집(API 서비스)이 이 목록을 메타데이터와 대조한다.
+// BlobMeta 는 목록에 나오는 blob 요약이다. 쓰레기 수집(API 서비스)·복구(다른 데이터 노드)가 쓴다.
 type BlobMeta struct {
 	ID        BlobID
+	CRC32C    uint32
 	Size      int64
 	CreatedAt time.Time
 }
 
-// List 는 삭제되지 않았고 createdBefore 전에 만들어진 blob 을 id 순으로 after 다음부터 limit 개 준다.
-// 막 만들어진 blob(메타데이터 커밋 전일 수 있다)을 빼려고 createdBefore 를 받는다.
-func (s *Store) List(after string, createdBefore time.Time, limit int) ([]BlobMeta, error) {
-	rows, err := s.db.Query(`SELECT blob_id, length, created_at FROM blobs
-		WHERE deleted_at IS NULL AND blob_id > ? AND created_at < ? ORDER BY blob_id LIMIT ?`,
-		after, createdBefore.UnixMilli(), limit)
+// List 는 그룹 group 의, 삭제되지 않았고 createdBefore 전에 만들어진 blob 을 id 순으로 after 다음부터
+// limit 개 준다. 막 만들어진 blob(메타데이터 커밋 전일 수 있다)을 빼려고 createdBefore 를 받는다.
+func (s *Store) List(group uint32, after string, createdBefore time.Time, limit int) ([]BlobMeta, error) {
+	rows, err := s.db.Query(`SELECT blob_id, length, crc32c, created_at FROM blobs
+		WHERE group_id = ? AND deleted_at IS NULL AND blob_id > ? AND created_at < ? ORDER BY blob_id LIMIT ?`,
+		group, after, createdBefore.UnixMilli(), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -30,7 +31,7 @@ func (s *Store) List(after string, createdBefore time.Time, limit int) ([]BlobMe
 		var id string
 		var meta BlobMeta
 		var created int64
-		if err := rows.Scan(&id, &meta.Size, &created); err != nil {
+		if err := rows.Scan(&id, &meta.Size, &meta.CRC32C, &created); err != nil {
 			return nil, err
 		}
 		if meta.ID, err = ParseBlobID(id); err != nil {
@@ -53,9 +54,6 @@ type Stats struct {
 	CorruptBlobs  int   `json:"corrupt_blobs"`
 }
 
-// needleSizeSQL 은 needleSize 와 같은 계산을 SQL 로 한 것이다(헤더 28 + 데이터 + CRC 4 를 8 바이트로 올림).
-const needleSizeSQL = `((28 + length + 4 + 7) / 8) * 8`
-
 func (s *Store) Stats() (Stats, error) {
 	var st Stats
 	err := s.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(sealed), 0), COALESCE(SUM(size), 0) FROM volumes`).
@@ -70,6 +68,25 @@ func (s *Store) Stats() (Stats, error) {
 			COUNT(CASE WHEN deleted_at IS NULL AND corrupt_at IS NOT NULL THEN 1 END)
 		FROM blobs`).Scan(&st.LiveBytes, &st.LiveBlobs, &st.DeletedBlobs, &st.CorruptBlobs)
 	return st, err
+}
+
+// GroupCounts 는 그룹별 살아 있는 blob 수다. 하트비트로 배치 서비스에 알린다.
+func (s *Store) GroupCounts() (map[uint32]int, error) {
+	rows, err := s.db.Query(`SELECT group_id, COUNT(*) FROM blobs WHERE deleted_at IS NULL GROUP BY group_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	counts := map[uint32]int{}
+	for rows.Next() {
+		var group uint32
+		var n int
+		if err := rows.Scan(&group, &n); err != nil {
+			return nil, err
+		}
+		counts[group] = n
+	}
+	return counts, rows.Err()
 }
 
 // CompactReport 는 압축 한 번의 결과다.
@@ -129,11 +146,12 @@ func (s *Store) Compact(minGarbageRatio float64) (CompactReport, error) {
 
 type liveNeedle struct {
 	id          string
+	format      int
 	offset, len int64
 }
 
 func (s *Store) compactVolume(volume uint32) (int, int64, error) {
-	rows, err := s.db.Query(`SELECT blob_id, offset, length FROM blobs
+	rows, err := s.db.Query(`SELECT blob_id, format, offset, length FROM blobs
 		WHERE volume_id = ? AND deleted_at IS NULL ORDER BY offset`, volume)
 	if err != nil {
 		return 0, 0, err
@@ -141,7 +159,7 @@ func (s *Store) compactVolume(volume uint32) (int, int64, error) {
 	var live []liveNeedle
 	for rows.Next() {
 		var n liveNeedle
-		if err := rows.Scan(&n.id, &n.offset, &n.len); err != nil {
+		if err := rows.Scan(&n.id, &n.format, &n.offset, &n.len); err != nil {
 			rows.Close()
 			return 0, 0, err
 		}
@@ -190,7 +208,7 @@ func (s *Store) moveBatch(src *os.File, live []liveNeedle, start int) (int, int6
 	if s.active == nil {
 		return 0, 0, errors.New("저장 엔진이 닫혔다")
 	}
-	if s.active.size > 0 && s.active.size+needleSize(live[start].len) > s.opts.VolumeMax {
+	if s.active.size > 0 && s.active.size+needleSize(live[start].format, live[start].len) > s.opts.VolumeMax {
 		if err := s.rollover(); err != nil {
 			return 0, 0, err
 		}
@@ -205,7 +223,7 @@ func (s *Store) moveBatch(src *os.File, live []liveNeedle, start int) (int, int6
 	end := start
 	writeAt := v.size
 	for end < len(live) && bytes < compactBatchBytes {
-		n := needleSize(live[end].len)
+		n := needleSize(live[end].format, live[end].len) // 형식은 그대로 옮긴다(needle 을 통째로 복사)
 		if writeAt > v.size && writeAt+n > s.opts.VolumeMax {
 			break // 이 볼륨은 찼다. 여기까지 커밋한다.
 		}
