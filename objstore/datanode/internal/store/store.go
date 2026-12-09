@@ -533,6 +533,28 @@ func (c *crcReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// Lookup 은 살아 있고 손상되지 않은 사본이 있는지와 그 크기·CRC 를 본다(재복제가 이미 가진 blob 을 건너뛸 때).
+func (s *Store) Lookup(id BlobID) (BlobMeta, bool, error) {
+	meta := BlobMeta{ID: id}
+	err := s.db.QueryRow(`SELECT length, crc32c FROM blobs WHERE blob_id = ? AND deleted_at IS NULL AND corrupt_at IS NULL`,
+		id.String()).Scan(&meta.Size, &meta.CRC32C)
+	if errors.Is(err, sql.ErrNoRows) {
+		return meta, false, nil
+	}
+	return meta, err == nil, err
+}
+
+// DropGroup 은 그룹의 모든 blob 에 삭제 표시를 한다. 이 노드가 그 그룹의 구성원에서 대체된 뒤에 쓴다
+// (spec 10.4절). 공간은 압축이 회수한다. 표시한 수를 돌려준다.
+func (s *Store) DropGroup(group uint32) (int64, error) {
+	res, err := s.db.Exec(`UPDATE blobs SET deleted_at = ? WHERE group_id = ? AND deleted_at IS NULL`,
+		time.Now().UnixMilli(), group)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // Delete 는 blob 에 삭제 표시를 한다. 없어도 오류가 아니다. 공간은 2차 GC 가 회수한다.
 func (s *Store) Delete(id BlobID) error {
 	_, err := s.db.Exec(`UPDATE blobs SET deleted_at = ? WHERE blob_id = ? AND deleted_at IS NULL`,
