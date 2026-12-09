@@ -1,7 +1,7 @@
 """StorageService — S3 호환 오브젝트 스토리지 접근 추상화 계층 (PRD 2.2).
 
-서버는 RustFS(compose 서비스 objectStorage)이고, 클라이언트는 AWS 공식 SDK(boto3)다(2026-11 MinIO →
-SeaweedFS → RustFS, SDK 는 minio → boto3). 표준 S3 API 만 쓰므로 AWS S3 등 다른 S3 호환 서버로 바꿀 때는 엔드포인트만
+서버는 objstore(compose 서비스 objectStorage, spec/objstore-design.md)이고, 클라이언트는 AWS 공식 SDK(boto3)다
+(2026-11 MinIO → SeaweedFS → RustFS → 2026-12 objstore, SDK 는 minio → boto3). 표준 S3 API 만 쓰므로 AWS S3 등 다른 S3 호환 서버로 바꿀 때는 엔드포인트만
 바꾸면 된다. 호출부는 boto3 를 직접 만지지 않는다 — 이 모듈의 인터페이스와 `ObjectNotFoundError`
 만 안다.
 
@@ -130,11 +130,11 @@ def make_s3_client(
 
     - addressing_style=path: 가상 호스트(`bucket.host`) 방식은 도커 내부 이름에서 풀리지 않는다.
       경로 방식이어야 presigned URL 의 Host 가 엔드포인트 그대로(`objectstorage:9000`)가 되고, nginx 가
-      같은 Host 를 실어 SigV4 서명이 맞는다(PRD 12). 호스트는 소문자여야 한다 — RustFS 는 Host 를
+      같은 Host 를 실어 SigV4 서명이 맞는다(PRD 12). 호스트는 소문자로 둔다 — 예전 RustFS 는 Host 를
       소문자로 정규화해 검증하므로 대문자가 섞인 엔드포인트로 만든 presigned URL 은 403 이 난다.
     - checksum=when_required: botocore 1.36+ 는 기본으로 업로드마다 CRC 체크섬 헤더를 붙인다.
       S3 호환 서버마다 지원이 들쭉날쭉해, 규격상 필수인 경우에만 보내게 해 호환 폭을 넓힌다.
-    - region 은 SigV4 서명에만 쓰인다. RustFS 는 값을 가리지 않는다.
+    - region 은 SigV4 서명에만 쓰인다. objstore 는 값을 가리지 않는다.
     """
     use_tls = settings.s3_secure if secure is None else secure
     host = endpoint or settings.s3_endpoint

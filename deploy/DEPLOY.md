@@ -40,6 +40,7 @@ cp .env.deploy.example .env && chmod 600 .env
 openssl rand -hex 32   # JWT_SECRET
 openssl rand -hex 24   # POSTGRES_PASSWORD
 openssl rand -hex 24   # S3_SECRET_KEY
+openssl rand -hex 24   # OBJSTORE_DATANODE_TOKEN
 ```
 
 ### 0-3. 스택 기동
@@ -197,6 +198,22 @@ mkdir -p backup-objects
 $DC --profile tools run --rm --no-deps --user "$(id -u):$(id -g)" \
   -v "$PWD/backup-objects:/backup" rclone sync s3:minidrive /backup
 ```
+
+### RustFS → objstore 전환 (2026-12-09, 1회)
+오브젝트 스토리지를 직접 만든 objstore(`objstore/`, spec/objstore-design.md)로 바꿨다. 서비스 이름
+`objectStorage` 와 접속 주소는 그대로라 backend·nginx 설정은 바뀌지 않는다. 새로 생긴 것:
+`objstore-datanode`(볼륨 `objstore_data`), 기존 db 컨테이너 안의 `objstore` DB, `.env` 의
+`OBJSTORE_DATANODE_TOKEN`(없으면 compose 가 기동을 거부한다).
+
+데이터는 옮기지 않고 초기화했다(원본은 OneDrive). 같은 전환을 다시 할 때:
+```bash
+cd /var/local/flex-drive && git pull --ff-only && cd deploy
+grep -q '^OBJSTORE_DATANODE_TOKEN=' .env || echo "OBJSTORE_DATANODE_TOKEN=$(openssl rand -hex 24)" >> .env
+DC="docker compose -f docker-compose.deploy.yml"
+$DC down -v --remove-orphans    # ⚠ DB·스토리지 전부 삭제. 데이터를 살리려면 rclone 으로 먼저 옮긴다
+$DC build && $DC up -d
+```
+그다음 셋업 위저드(`/drive/setup`)로 관리자를 다시 만든다.
 
 ### SeaweedFS → RustFS 전환 (2026-11-21, 1회)
 오브젝트 스토리지가 SeaweedFS 에서 RustFS 로 바뀌었고, compose 서비스 이름도 `seaweedfs` →

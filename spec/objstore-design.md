@@ -165,7 +165,8 @@ multipart_parts(upload_id, part_number, blob_id, size, etag, created_at,
 ## 5. Mini Drive 에 끼우기
 
 - compose 서비스 이름·호스트는 그대로 `objectStorage` / `objectstorage:9000`. 백엔드·nginx 설정은 손대지 않는다.
-- `docker-compose.objstore.yml`(override)이 `objectStorage` 를 API 서비스 빌드로 바꾸고, `objstore-datanode`(볼륨 `objstore_data`)를 더하고, `objectStorage-init` 을 API 이미지의 init 모드(`--objstore.init` 으로 기동해 할 일을 하고 종료)로 바꾼다. init 은 ① `objstore` DB 가 없으면 만들고(PG 초기화 스크립트는 빈 볼륨에서만 돌기 때문에 앱이 직접 한다) ② 스키마를 맞추고 ③ 버킷을 만든다.
+- **2026-12-09 갱신: objstore 가 기본이 됐다.** 아래 override 내용은 `docker-compose.yml`·`deploy/docker-compose.deploy.yml` 에 합쳤고 override 파일은 지웠다. RustFS 로 되돌리려면 git 이력(11ee492 이전)을 본다.
+- (당시) `docker-compose.objstore.yml`(override)이 `objectStorage` 를 API 서비스 빌드로 바꾸고, `objstore-datanode`(볼륨 `objstore_data`)를 더하고, `objectStorage-init` 을 API 이미지의 init 모드(`--objstore.init` 으로 기동해 할 일을 하고 종료)로 바꾼다. init 은 ① `objstore` DB 가 없으면 만들고(PG 초기화 스크립트는 빈 볼륨에서만 돌기 때문에 앱이 직접 한다) ② 스키마를 맞추고 ③ 버킷을 만든다.
 - API 서비스는 `db`·`objstore-datanode` 에 `depends_on: service_healthy` 를 걸고, 자기 `/health` 에서 둘 다 확인한다. 접속 정보는 기존 `POSTGRES_USER`/`POSTGRES_PASSWORD` 를 쓰고 DB 이름만 `OBJSTORE_DB`(기본 `objstore`)로 다르게 한다.
   ```
   docker compose -f docker-compose.yml -f docker-compose.objstore.yml up -d
@@ -227,7 +228,7 @@ objstore/
     adapter/in/s3  SigV4·라우팅·XML·오류 매핑      adapter/in/web  /health
     adapter/out/persistence  JPA + Flyway          adapter/out/datanode  RestClient(JDK HttpClient)
   scripts/gateway-smoke.sh   nginx /_s3/ 경로 스모크
-docker-compose.objstore.yml  RustFS 대신 끼우는 override
+docker-compose.yml           objectStorage = objstore 가 기본(처음엔 docker-compose.objstore.yml override 였다)
 ```
 
 헥사고날을 고른 이유: 3차(데이터 노드 여러 개·배치·복제)와 4차(메타데이터 샤딩)에서 바뀌는 곳이 정확히
