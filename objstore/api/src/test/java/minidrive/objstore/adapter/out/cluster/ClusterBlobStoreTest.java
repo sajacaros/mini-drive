@@ -1,0 +1,175 @@
+package minidrive.objstore.adapter.out.cluster;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import minidrive.objstore.adapter.out.cluster.ClusterMap.GroupView;
+import minidrive.objstore.adapter.out.cluster.ClusterMap.MemberView;
+import minidrive.objstore.application.port.out.BlobStore.StoredBlob;
+import minidrive.objstore.domain.error.ErrorType;
+import minidrive.objstore.domain.error.ObjstoreException;
+import minidrive.objstore.domain.object.BlobId;
+import minidrive.objstore.domain.object.Segment;
+import org.junit.jupiter.api.Test;
+
+/** 데이터 라우팅 규칙: 구성원 넘김, 동기화 중 구성원 제외, 그룹을 넘는 목록, 최선 노력 삭제. HTTP 없이. */
+class ClusterBlobStoreTest {
+
+    private static MemberView member(String id, String state, boolean up) {
+        return new MemberView(id, "http://" + id, state, up, false);
+    }
+
+    private final ClusterMap clusterMap = new ClusterMap(List.of(
+            new GroupView(1, false, List.of(member("a", "in_sync", false), member("b", "syncing", true),
+                    member("c", "in_sync", true))),
+            new GroupView(2, true, List.of(member("c", "in_sync", true), member("d", "in_sync", true),
+                    member("e", "in_sync", true)))));
+
+    private final PlacementClient placement = new PlacementClient(null) {
+        @Override
+        ClusterMap fetchMap() {
+            return clusterMap;
+        }
+
+        @Override
+        Assignment assign() {
+            return new Assignment(2, "http://c", List.of("http://d", "http://e"));
+        }
+
+        @Override
+        void suspect(List<String> nodeUrls) {
+            suspected.addAll(nodeUrls);
+        }
+    };
+
+    private final List<String> suspected = new ArrayList<>();
+    private boolean replicaFails;
+
+    private final Set<String> downNodes = new HashSet<>();
+    private final List<String> readFrom = new ArrayList<>();
+    private final List<String> deletedOn = new ArrayList<>();
+    /** "노드|그룹" → 그 노드가 가진 그 그룹의 blob. c 는 두 그룹 모두의 구성원이다. */
+    private final Map<String, List<DataNodeClient.Listed>> listings = Map.of(
+            "http://c|1", List.of(listed("10000000-0000-0000-0000-000000000001")),
+            "http://c|2", List.of(listed("20000000-0000-0000-0000-000000000001"),
+                    listed("20000000-0000-0000-0000-000000000002")));
+
+    private static DataNodeClient.Listed listed(String uuid) {
+        return new DataNodeClient.Listed(uuid, 1, 0);
+    }
+
+    private final DataNodeClient nodes = new DataNodeClient(null) {
+        @Override
+        InputStream open(String node, Segment segment) {
+            readFrom.add(node);
+            if (downNodes.contains(node)) {
+                throw new NodeUnavailableException(node + " 다운", null);
+            }
+            return new ByteArrayInputStream(node.getBytes());
+        }
+
+        @Override
+        void delete(String node, BlobId id) {
+            if (downNodes.contains(node)) {
+                throw new NodeUnavailableException(node + " 다운", null);
+            }
+            deletedOn.add(node);
+        }
+
+        @Override
+        List<Listed> list(String node, int group, String after, Instant createdBefore, int limit) {
+            return listings.getOrDefault(node + "|" + group, List.of()).stream()
+                    .filter(l -> l.blobId().compareTo(after) > 0)
+                    .limit(limit)
+                    .toList();
+        }
+
+        @Override
+        BlobId putPrimary(String primary, int group, List<String> replicas, InputStream content, long length) {
+            if (replicaFails) {
+                throw new NodeUnavailableException("복제 실패", null, List.of("http://e"));
+            }
+            return new BlobId(group, UUID.randomUUID());
+        }
+    };
+
+    private final ClusterBlobStore store = new ClusterBlobStore(placement,
+            new ClusterMapCache(placement, Duration.ofSeconds(5), Clock.systemUTC()), nodes);
+
+    private static Segment segmentIn(int group) {
+        return Segment.wholeBlob(new BlobId(group, UUID.randomUUID()), 10);
+    }
+
+    @Test
+    void 읽기는_살아_있는_동기화_구성원부터_하고_동기화_중인_구성원은_건너뛴다() throws IOException {
+        try (InputStream in = store.open(segmentIn(1))) {
+            assertThat(new String(in.readAllBytes())).isEqualTo("http://c");
+        }
+        assertThat(readFrom).containsExactly("http://c"); // a 는 다운으로 보여 뒤로, b 는 동기화 중
+    }
+
+    @Test
+    void 구성원이_실패하면_다음_구성원으로_넘어간다() throws IOException {
+        downNodes.add("http://c");
+        try (InputStream in = store.open(segmentIn(1))) {
+            assertThat(new String(in.readAllBytes())).isEqualTo("http://a"); // 다운으로 보여도 마지막 수단으로 시도
+        }
+        assertThat(readFrom).containsExactly("http://c", "http://a");
+    }
+
+    @Test
+    void 모든_구성원이_실패하면_저장소_불가() {
+        downNodes.addAll(List.of("http://c", "http://a"));
+        assertThatThrownBy(() -> store.open(segmentIn(1))).isInstanceOfSatisfying(ObjstoreException.class,
+                e -> assertThat(e.type()).isEqualTo(ErrorType.STORAGE_UNAVAILABLE));
+        assertThatThrownBy(() -> store.open(segmentIn(99))).isInstanceOf(ObjstoreException.class);
+    }
+
+    @Test
+    void 쓰기는_배정받은_그룹의_주소를_돌려준다() {
+        assertThat(store.put(new ByteArrayInputStream(new byte[3]), 3).group()).isEqualTo(2);
+    }
+
+    @Test
+    void 쓰기가_실패하면_닿지_못한_노드를_배치_서비스에_알린다() {
+        replicaFails = true;
+        assertThatThrownBy(() -> store.put(new ByteArrayInputStream(new byte[3]), 3))
+                .isInstanceOfSatisfying(ObjstoreException.class,
+                        e -> assertThat(e.type()).isEqualTo(ErrorType.STORAGE_UNAVAILABLE));
+        assertThat(suspected).containsExactly("http://e");
+    }
+
+    @Test
+    void 삭제는_닿는_구성원_모두에_보낸다() {
+        downNodes.add("http://d");
+        store.delete(new BlobId(2, UUID.randomUUID()));
+        assertThat(deletedOn).containsExactly("http://c", "http://e");
+    }
+
+    @Test
+    void 목록은_그룹을_넘어_이어진다() {
+        List<StoredBlob> first = store.list(Optional.empty(), Instant.now(), 2);
+        assertThat(first).extracting(b -> b.id().group()).containsExactly(1, 2);
+        List<StoredBlob> rest = store.list(Optional.of(first.getLast().id()), Instant.now(), 10);
+        assertThat(rest).extracting(b -> b.id().toString()).containsExactly("20000000-0000-0000-0000-000000000002");
+        assertThat(rest.getFirst().id().group()).isEqualTo(2);
+    }
+
+    @Test
+    void 쓸_그룹이_있으면_가용() {
+        assertThat(store.isAvailable()).isTrue();
+    }
+}

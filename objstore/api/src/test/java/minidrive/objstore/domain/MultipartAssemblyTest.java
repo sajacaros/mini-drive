@@ -24,7 +24,7 @@ class MultipartAssemblyTest {
 
     private static Part part(int number, long size, String etag) {
         return new Part(new PartNumber(number), new ETag(etag),
-                Segments.of(Segment.wholeBlob(new BlobId(UUID.randomUUID()), size)), Instant.EPOCH);
+                Segments.of(Segment.wholeBlob(new BlobId(BlobId.LEGACY_GROUP, UUID.randomUUID()), size)), Instant.EPOCH);
     }
 
     private static CompletedPart wanted(int number, String etag) {

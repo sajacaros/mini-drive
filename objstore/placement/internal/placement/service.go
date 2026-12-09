@@ -30,7 +30,7 @@ var ErrNoWritableGroup = errors.New("쓸 수 있는 복제 그룹이 없다")
 type Config struct {
 	Replicas      int           // 그룹 크기(복제 수). 기본 3
 	DesiredGroups int           // 유지할 그룹 수. 기본 3
-	NodeTimeout   time.Duration // 하트비트가 이만큼 없으면 다운. 기본 30s
+	NodeTimeout   time.Duration // 하트비트가 이만큼 없으면 다운. 기본 15s(교재의 예)
 	// StartupGrace 동안은 새 그룹을 만들지 않는다 — 기존 노드가 자기 그룹을 먼저 알릴 시간을 준다.
 	StartupGrace time.Duration
 	Now          func() time.Time
@@ -45,7 +45,7 @@ func (c *Config) fill() {
 		c.DesiredGroups = 3
 	}
 	if c.NodeTimeout <= 0 {
-		c.NodeTimeout = 30 * time.Second
+		c.NodeTimeout = 15 * time.Second
 	}
 	if c.Now == nil {
 		c.Now = time.Now
@@ -64,6 +64,9 @@ type Node struct {
 	FreeBytes     uint64
 	LastSeen      time.Time
 	Groups        map[uint32]int // 그룹 id → 노드가 가진 blob 수(하트비트 보고)
+	// SuspectedAt 은 데이터 경로(API)가 이 노드에 닿지 못했다고 알린 시각이다. 그 뒤 하트비트가 오기 전까지는
+	// 쓰기 배정에서 뺀다 — 하트비트 시간 초과(다운 판정)를 기다리지 않고 쓰기를 살리려고. 저장하지 않는다.
+	SuspectedAt time.Time
 }
 
 // Member 는 그룹 구성원이다. 순서가 의미 있다 — 0번이 주 노드.
@@ -362,17 +365,37 @@ func (s *Service) upNodes() []*Node {
 	return out
 }
 
-// writable 은 그룹이 쓰기를 받을 수 있는지다: 구성원이 다 찼고, 모두 동기화됐고, 모두 살아 있다.
+// suspected 는 데이터 경로가 닿지 못했다고 알린 뒤 아직 하트비트가 오지 않은 노드다.
+func (s *Service) suspected(n *Node) bool {
+	return n != nil && n.SuspectedAt.After(n.LastSeen)
+}
+
+// writable 은 그룹이 쓰기를 받을 수 있는지다: 구성원이 다 찼고, 모두 동기화됐고, 모두 살아 있고 의심받지 않는다.
 func (s *Service) writable(g *Group) bool {
 	if len(g.Members) < s.cfg.Replicas {
 		return false
 	}
 	for _, m := range g.Members {
-		if m.State != InSync || !s.isUp(s.nodes[m.NodeID]) {
+		n := s.nodes[m.NodeID]
+		if m.State != InSync || !s.isUp(n) || s.suspected(n) {
 			return false
 		}
 	}
 	return true
+}
+
+// Suspect 는 데이터 경로가 url 의 노드에 닿지 못했다고 알린다. 모르는 주소면 무시한다.
+func (s *Service) Suspect(url string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, n := range s.nodes {
+		if n.URL == url {
+			n.SuspectedAt = s.cfg.Now()
+			s.cfg.Log.Warn("데이터 경로가 노드 실패를 알렸다 — 다음 하트비트까지 쓰기 배정에서 뺀다", "node", n.ID)
+			return true
+		}
+	}
+	return false
 }
 
 // Assignment 는 쓰기 한 건의 대상이다. 주 노드가 받아 부 노드에 복제한다.
@@ -417,10 +440,11 @@ type GroupView struct {
 }
 
 type MemberView struct {
-	NodeID string `json:"node_id"`
-	URL    string `json:"url"`
-	State  string `json:"state"`
-	Up     bool   `json:"up"`
+	NodeID  string `json:"node_id"`
+	URL     string `json:"url"`
+	State   string `json:"state"`
+	Up      bool   `json:"up"`
+	Suspect bool   `json:"suspect"`
 }
 
 type NodeView struct {
@@ -442,7 +466,8 @@ func (s *Service) Map() ClusterMap {
 		view := GroupView{ID: g.ID, Writable: s.writable(g)}
 		for _, m := range g.Members {
 			n := s.nodes[m.NodeID]
-			view.Members = append(view.Members, MemberView{NodeID: m.NodeID, URL: urlOf(n), State: m.State, Up: s.isUp(n)})
+			view.Members = append(view.Members, MemberView{NodeID: m.NodeID, URL: urlOf(n), State: m.State,
+				Up: s.isUp(n), Suspect: s.suspected(n)})
 		}
 		cm.Groups = append(cm.Groups, view)
 	}

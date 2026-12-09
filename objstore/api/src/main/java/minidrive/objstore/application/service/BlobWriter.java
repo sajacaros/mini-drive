@@ -49,7 +49,9 @@ class BlobWriter {
         try {
             blobId = blobStore.put(counted, body.length());
         } catch (ObjstoreException e) {
-            if (counted.count() < body.length()) {
+            // 클라이언트 본문이 정말 일찍 끝났을 때만 클라이언트 탓(400)이다. 저장소가 다 읽기 전에 실패했으면
+            // 저장소 탓(503) 그대로 둔다 — 그래야 S3 클라이언트가 다시 시도한다.
+            if (counted.endedEarly(body.length())) {
                 throw new ObjstoreException(ErrorType.INCOMPLETE_BODY,
                         "본문이 Content-Length(%d)보다 짧다".formatted(body.length()), e);
             }
@@ -77,16 +79,18 @@ class BlobWriter {
         }
     }
 
-    /** 실제로 읽힌 바이트 수를 센다 — 본문이 짧아 실패했는지 가려내려고. */
+    /** 실제로 읽힌 바이트 수와 본문 끝(EOF)을 본 적이 있는지 센다 — 실패가 누구 탓인지 가리려고. */
     private static final class CountingInputStream extends FilterInputStream {
         private long count;
+        private boolean sawEnd;
 
         CountingInputStream(InputStream in) {
             super(in);
         }
 
-        long count() {
-            return count;
+        /** 본문이 expected 바이트에 못 미친 채 끝났다. */
+        boolean endedEarly(long expected) {
+            return sawEnd && count < expected;
         }
 
         @Override
@@ -94,6 +98,8 @@ class BlobWriter {
             int b = super.read();
             if (b >= 0) {
                 count++;
+            } else {
+                sawEnd = true;
             }
             return b;
         }
@@ -103,6 +109,8 @@ class BlobWriter {
             int n = super.read(buffer, offset, length);
             if (n > 0) {
                 count += n;
+            } else if (n < 0) {
+                sawEnd = true;
             }
             return n;
         }

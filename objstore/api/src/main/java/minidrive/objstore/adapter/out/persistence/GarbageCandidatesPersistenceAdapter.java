@@ -28,10 +28,14 @@ class GarbageCandidatesPersistenceAdapter implements GarbageCandidates {
         if (ids.isEmpty()) {
             return 0;
         }
-        Set<UUID> wanted = new HashSet<>(uuids(ids));
-        wanted.removeAll(candidates.findExistingIds(wanted));
-        candidates.saveAll(wanted.stream().map(id -> new GarbageCandidateEntity(id, seenAt)).toList());
-        return wanted.size();
+        Set<UUID> existing = new HashSet<>(candidates.findExistingIds(uuids(ids)));
+        List<GarbageCandidateEntity> fresh = ids.stream()
+                .filter(id -> !existing.contains(id.value()))
+                .distinct()
+                .map(id -> new GarbageCandidateEntity(id, seenAt))
+                .toList();
+        candidates.saveAll(fresh);
+        return fresh.size();
     }
 
     @Override

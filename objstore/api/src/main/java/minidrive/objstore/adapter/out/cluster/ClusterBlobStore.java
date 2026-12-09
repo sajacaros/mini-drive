@@ -1,0 +1,116 @@
+package minidrive.objstore.adapter.out.cluster;
+
+import java.io.InputStream;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+import minidrive.objstore.adapter.out.cluster.ClusterMap.GroupView;
+import minidrive.objstore.adapter.out.cluster.ClusterMap.MemberView;
+import minidrive.objstore.application.port.out.BlobStore;
+import minidrive.objstore.domain.error.ErrorType;
+import minidrive.objstore.domain.error.ObjstoreException;
+import minidrive.objstore.domain.object.BlobId;
+import minidrive.objstore.domain.object.Segment;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * 교재의 "데이터 라우팅 서비스"(spec/objstore-design.md 10.3절). 배치 서비스가 정한 그룹의 주 노드에 쓰고,
+ * 읽기는 그룹의 동기화된 구성원 중 하나에서 하되 실패하면 다음 구성원으로 넘어간다.
+ *
+ * <p>쓰기는 다시 시도하지 않는다 — 클라이언트 본문이 스트림이라 되감을 수 없다. 실패는 503 으로 돌려주고
+ * S3 클라이언트의 재시도에 맡긴다(boto3 기본 3회). 다음 시도는 배치 서비스가 다른 그룹을 줄 수 있다.
+ */
+class ClusterBlobStore implements BlobStore {
+
+    private static final Logger log = LoggerFactory.getLogger(ClusterBlobStore.class);
+
+    private final PlacementClient placement;
+    private final ClusterMapCache map;
+    private final DataNodeClient nodes;
+
+    ClusterBlobStore(PlacementClient placement, ClusterMapCache map, DataNodeClient nodes) {
+        this.placement = placement;
+        this.map = map;
+        this.nodes = nodes;
+    }
+
+    @Override
+    public BlobId put(InputStream content, long length) {
+        try {
+            PlacementClient.Assignment target = placement.assign();
+            return nodes.putPrimary(target.primary(), target.group(), target.replicas(), content, length);
+        } catch (NodeUnavailableException e) {
+            if (!e.failedNodes().isEmpty()) {
+                placement.suspect(e.failedNodes()); // 다음 쓰기부터 그 노드가 든 그룹을 피한다
+            }
+            map.refresh();
+            throw unavailable("blob 저장 실패: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public InputStream open(Segment segment) {
+        GroupView group = groupOf(segment.blobId().group());
+        NodeUnavailableException last = null;
+        for (MemberView member : group.readable()) {
+            try {
+                return nodes.open(member.url(), segment);
+            } catch (NodeUnavailableException e) {
+                log.warn("구성원 {} 에서 읽지 못해 다음 구성원으로 넘어간다: {}", member.nodeId(), e.getMessage());
+                last = e;
+            }
+        }
+        map.refresh();
+        throw unavailable("그룹 %d 의 어느 구성원에서도 blob %s 을 읽을 수 없다".formatted(group.id(), segment.blobId()), last);
+    }
+
+    /** 모든 구성원에 삭제 표시를 보낸다(최선 노력). 닿지 못한 구성원의 사본은 그 노드의 쓰레기로 남는다. */
+    @Override
+    public void delete(BlobId id) {
+        map.current().group(id.group()).ifPresent(group -> group.members().forEach(member -> {
+            try {
+                nodes.delete(member.url(), id);
+            } catch (NodeUnavailableException e) {
+                log.warn("구성원 {} 에 삭제를 전하지 못했다: {}", member.nodeId(), e.getMessage());
+            }
+        }));
+    }
+
+    @Override
+    public boolean isAvailable() {
+        return map.refresh().hasWritableGroup();
+    }
+
+    /** 그룹 id 순, 그룹 안에서는 UUID 순. 그룹마다 동기화된 구성원 하나에서 읽는다. */
+    @Override
+    public List<StoredBlob> list(Optional<BlobId> after, Instant createdBefore, int limit) {
+        List<StoredBlob> out = new ArrayList<>();
+        int fromGroup = after.map(BlobId::group).orElse(1);
+        for (GroupView group : map.current().groupsFrom(fromGroup).toList()) {
+            String afterUuid = after.filter(a -> a.group() == group.id()).map(BlobId::toString).orElse("");
+            String node = group.readable().stream().findFirst().map(MemberView::url)
+                    .orElseThrow(() -> unavailable("그룹 %d 에 읽을 수 있는 구성원이 없다".formatted(group.id()), null));
+            for (DataNodeClient.Listed blob : nodes.list(node, group.id(), afterUuid, createdBefore, limit - out.size())) {
+                out.add(new StoredBlob(new BlobId(group.id(), UUID.fromString(blob.blobId())), blob.size(),
+                        Instant.ofEpochMilli(blob.createdAt())));
+            }
+            if (out.size() >= limit) {
+                break;
+            }
+        }
+        return out;
+    }
+
+    private GroupView groupOf(int id) {
+        return map.current().group(id)
+                .or(() -> map.refresh().group(id))
+                .orElseThrow(() -> unavailable("클러스터 맵에 그룹 " + id + " 이 없다", null));
+    }
+
+    private static ObjstoreException unavailable(String message, Throwable cause) {
+        return new ObjstoreException(ErrorType.STORAGE_UNAVAILABLE, message, cause);
+    }
+}

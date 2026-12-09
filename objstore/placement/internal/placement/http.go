@@ -16,6 +16,7 @@ const TokenHeader = "X-Objstore-Token"
 //	POST /heartbeat   데이터 노드 상태 → {"drop_groups":[...]}
 //	GET  /cluster     클러스터 맵(그룹·구성원·노드)
 //	POST /assign      쓸 그룹 → {"group","primary","replicas"}. 없으면 503
+//	POST /suspect     {"urls":[...]} 데이터 경로가 닿지 못한 노드 — 다음 하트비트까지 쓰기 배정에서 뺀다
 //	GET  /health      인증 없음
 func Handler(s *Service, token string, log *slog.Logger) http.Handler {
 	h := &handler{s: s, token: token, log: log}
@@ -24,6 +25,7 @@ func Handler(s *Service, token string, log *slog.Logger) http.Handler {
 	mux.HandleFunc("POST /heartbeat", h.auth(h.heartbeat))
 	mux.HandleFunc("GET /cluster", h.auth(func(w http.ResponseWriter, r *http.Request) { writeJSON(w, s.Map()) }))
 	mux.HandleFunc("POST /assign", h.auth(h.assign))
+	mux.HandleFunc("POST /suspect", h.auth(h.suspect))
 	return mux
 }
 
@@ -91,6 +93,23 @@ func (h *handler) assign(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]any{"group": a.Group, "primary": a.Primary, "replicas": a.Replicas})
+}
+
+func (h *handler) suspect(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		URLs []string `json:"urls"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "JSON 이 올바르지 않다")
+		return
+	}
+	known := 0
+	for _, u := range req.URLs {
+		if h.s.Suspect(u) {
+			known++
+		}
+	}
+	writeJSON(w, map[string]int{"suspected": known})
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

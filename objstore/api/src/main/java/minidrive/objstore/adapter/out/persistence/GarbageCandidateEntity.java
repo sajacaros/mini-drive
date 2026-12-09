@@ -17,18 +17,22 @@ class GarbageCandidateEntity {
     @Column(name = "blob_id")
     private UUID blobId;
 
+    @Column(name = "group_id", nullable = false)
+    private int groupId;
+
     @Column(name = "first_seen_at", nullable = false)
     private Instant firstSeenAt;
 
     protected GarbageCandidateEntity() {
     }
 
-    GarbageCandidateEntity(UUID blobId, Instant firstSeenAt) {
-        this.blobId = blobId;
+    GarbageCandidateEntity(BlobId blob, Instant firstSeenAt) {
+        this.blobId = blob.value();
+        this.groupId = blob.group();
         this.firstSeenAt = firstSeenAt;
     }
 
     GarbageCandidate toDomain() {
-        return new GarbageCandidate(new BlobId(blobId), firstSeenAt);
+        return new GarbageCandidate(new BlobId(groupId, blobId), firstSeenAt);
     }
 }

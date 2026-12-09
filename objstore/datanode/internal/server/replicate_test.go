@@ -82,6 +82,13 @@ func TestFailedReplicationRollsBackEverywhere(t *testing.T) {
 	if res.StatusCode != http.StatusBadGateway {
 		t.Fatalf("부 노드 실패인데 %d", res.StatusCode)
 	}
+	var failure struct {
+		FailedReplicas []string `json:"failed_replicas"`
+	}
+	json.NewDecoder(res.Body).Decode(&failure)
+	if len(failure.FailedReplicas) != 1 || failure.FailedReplicas[0] != dead.URL {
+		t.Fatalf("실패한 부 노드를 알려야 한다: %+v", failure)
+	}
 	for _, n := range []node{primary, a} {
 		if st, _ := n.store.Stats(); st.LiveBlobs != 0 {
 			t.Fatalf("%s 에 사본이 남았다: %+v", n.srv.URL, st)

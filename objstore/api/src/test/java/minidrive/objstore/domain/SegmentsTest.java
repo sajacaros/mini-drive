@@ -11,8 +11,8 @@ import org.junit.jupiter.api.Test;
 
 class SegmentsTest {
 
-    private final BlobId a = new BlobId(UUID.randomUUID());
-    private final BlobId b = new BlobId(UUID.randomUUID());
+    private final BlobId a = new BlobId(BlobId.LEGACY_GROUP, UUID.randomUUID());
+    private final BlobId b = new BlobId(BlobId.LEGACY_GROUP, UUID.randomUUID());
     // 객체 = a[0,10) + b[100,120) → 총 30 바이트
     private final Segments segments = Segments.of(new Segment(a, 0, 10), new Segment(b, 100, 20));
 

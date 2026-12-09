@@ -143,3 +143,26 @@ func TestZonesFallbackAndPersistence(t *testing.T) {
 		t.Fatalf("재기동 후 맵 %+v", g)
 	}
 }
+
+func TestSuspectedNodeLeavesWriteRotationUntilNextHeartbeat(t *testing.T) {
+	clock := &fakeClock{now: time.Unix(1_000_000, 0)}
+	s := open(t, t.TempDir(), clock, Config{DesiredGroups: 1})
+	for _, n := range [][2]string{{"dn1", "a"}, {"dn2", "b"}, {"dn3", "c"}} {
+		beat(t, s, n[0], n[1], nil)
+	}
+	clock.advance(time.Second)
+	if !s.Suspect("http://dn2") || s.Suspect("http://unknown") {
+		t.Fatal("알려진 주소만 의심한다")
+	}
+	if _, err := s.Assign(); !errors.Is(err, ErrNoWritableGroup) {
+		t.Fatalf("의심받는 노드가 든 그룹에 배정했다: %v", err)
+	}
+	if m := s.Map().Groups[0].Members; !m[1].Suspect || !m[1].Up {
+		t.Fatalf("%+v", m)
+	}
+	clock.advance(time.Second)
+	beat(t, s, "dn2", "b", nil) // 살아 있었다 — 하트비트가 의심을 지운다
+	if _, err := s.Assign(); err != nil {
+		t.Fatalf("하트비트 뒤에도 배정하지 않는다: %v", err)
+	}
+}

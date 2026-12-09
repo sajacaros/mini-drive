@@ -1,0 +1,113 @@
+package minidrive.objstore.adapter.out.cluster;
+
+import com.fasterxml.jackson.annotation.JsonProperty;
+import java.io.InputStream;
+import java.time.Instant;
+import java.util.List;
+import java.util.UUID;
+import minidrive.objstore.domain.object.BlobId;
+import minidrive.objstore.domain.object.Segment;
+import org.springframework.http.MediaType;
+import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClientException;
+
+/** 데이터 노드 하나에 보내는 요청(spec 2.1·10.3절). 노드 주소는 요청마다 받는다. */
+class DataNodeClient {
+
+    static final String REPLICAS_HEADER = "X-Objstore-Replicas";
+
+    private final RestClient client;
+
+    DataNodeClient(RestClient client) {
+        this.client = client;
+    }
+
+    private record PutResponse(@JsonProperty("blob_id") String blobId, int group, long size) {
+    }
+
+    /** 주 노드가 부 노드 복제에 실패했을 때(502)의 응답. */
+    private record ReplicationFailure(String error, @JsonProperty("failed_replicas") List<String> failedReplicas) {
+    }
+
+    record Listed(@JsonProperty("blob_id") String blobId, long size, @JsonProperty("created_at") long createdAt) {
+    }
+
+    private record ListResponse(List<Listed> blobs) {
+    }
+
+    /**
+     * 주 노드에 쓰고 부 노드 복제까지 끝나야 돌아온다. 실패하면 닿지 못한 노드를 예외에 싣는다 —
+     * 주 노드에 연결조차 못 했으면 주 노드, 복제가 실패했으면(502) 주 노드가 알려 준 부 노드.
+     */
+    BlobId putPrimary(String primary, int group, List<String> replicas, InputStream content, long length) {
+        PutResponse response;
+        try {
+            response = client.put()
+                    .uri(primary + "/blobs?group={group}", group)
+                    .header(REPLICAS_HEADER, String.join(",", replicas))
+                    .contentType(MediaType.APPLICATION_OCTET_STREAM)
+                    .contentLength(length)
+                    .body(out -> content.transferTo(out))
+                    .exchange((request, reply) -> {
+                        int status = reply.getStatusCode().value();
+                        if (status == 201) {
+                            return reply.bodyTo(PutResponse.class);
+                        }
+                        if (status == 502) {
+                            ReplicationFailure failure = reply.bodyTo(ReplicationFailure.class);
+                            List<String> failed = failure == null || failure.failedReplicas() == null
+                                    ? List.of() : failure.failedReplicas();
+                            throw new NodeUnavailableException(primary + ": " + (failure == null ? "복제 실패" : failure.error()),
+                                    null, failed);
+                        }
+                        throw new NodeUnavailableException(primary + ": 쓰기 실패 " + status, null);
+                    });
+        } catch (RestClientException e) {
+            throw new NodeUnavailableException(primary + ": 쓰기 실패", e, List.of(primary));
+        }
+        if (response == null || response.size() != length || response.group() != group) {
+            throw new NodeUnavailableException(primary + ": 주 노드가 받은 내용이 요청과 다르다", null);
+        }
+        return new BlobId(group, UUID.fromString(response.blobId()));
+    }
+
+    InputStream open(String node, Segment segment) {
+        long last = segment.offset() + segment.length() - 1;
+        try {
+            return client.get()
+                    .uri(node + "/blobs/{id}", segment.blobId().toString())
+                    .header("Range", "bytes=%d-%d".formatted(segment.offset(), last))
+                    .exchange((request, response) -> {
+                        int status = response.getStatusCode().value();
+                        if (status != 200 && status != 206) {
+                            response.close();
+                            throw new NodeUnavailableException(node + ": blob " + segment.blobId() + " 읽기 " + status, null);
+                        }
+                        return response.getBody();
+                    }, false);
+        } catch (RestClientException e) {
+            throw new NodeUnavailableException(node + ": 읽기 실패", e);
+        }
+    }
+
+    void delete(String node, BlobId id) {
+        try {
+            client.delete().uri(node + "/blobs/{id}", id.toString()).retrieve().toBodilessEntity();
+        } catch (RestClientException e) {
+            throw new NodeUnavailableException(node + ": 삭제 실패", e);
+        }
+    }
+
+    List<Listed> list(String node, int group, String after, Instant createdBefore, int limit) {
+        try {
+            ListResponse response = client.get()
+                    .uri(node + "/blobs?group={group}&after={after}&created_before={before}&limit={limit}",
+                            group, after, createdBefore.toEpochMilli(), limit)
+                    .retrieve()
+                    .body(ListResponse.class);
+            return response == null || response.blobs() == null ? List.of() : response.blobs();
+        } catch (RestClientException e) {
+            throw new NodeUnavailableException(node + ": 목록 실패", e);
+        }
+    }
+}

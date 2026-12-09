@@ -55,6 +55,17 @@ x-backend-env: &backend-env
   # 생성 계열은 low 로 충분하다 — medium 이상에서는 한 마디 응답에도 추론 토큰이 폭증한다.
   WIKI_LLM_REASONING_EFFORT: ${WIKI_LLM_REASONING_EFFORT:-low}
 
+x-datanode-env: &datanode-env
+  DATANODE_TOKEN: ${OBJSTORE_DATANODE_TOKEN:?deploy/.env 에 OBJSTORE_DATANODE_TOKEN 을 넣는다}
+  DATANODE_PLACEMENT_URL: http://objstore-placement:8081
+  # 쓰레기 비율이 기준 이상인 봉인 볼륨을 주기적으로 압축한다(spec/objstore-design.md 9.2절)
+  DATANODE_VOLUME_MAX: ${DATANODE_VOLUME_MAX:-1073741824}   # 볼륨 봉인 크기(바이트)
+  DATANODE_COMPACT_INTERVAL: ${DATANODE_COMPACT_INTERVAL:-1h}
+  DATANODE_COMPACT_MIN_GARBAGE: ${DATANODE_COMPACT_MIN_GARBAGE:-0.5}
+  # 살아 있는 needle 을 다시 읽어 CRC·헤더를 확인한다(spec 9.5절). 디스크를 나눠 쓰게 속도를 묶는다
+  DATANODE_SCRUB_INTERVAL: ${DATANODE_SCRUB_INTERVAL:-24h}
+  DATANODE_SCRUB_RATE_MB: ${DATANODE_SCRUB_RATE_MB:-50}
+
 services:
   # ── 게이트웨이 (기존 host nginx 가 여기로 프록시) ─────
   nginx:
@@ -182,7 +193,8 @@ services:
   # 클라이언트(boto3)는 엔드포인트만 이쪽을 본다. 서비스 이름을 제품명이 아닌 objectStorage 로 둔 건, 스토리지를
   # 또 바꿔도 nginx Host·presigned URL·config 를 안 건드리기 위해서다.
   #   objectStorage-init  기존 db 에 `objstore` DB 가 없으면 만든다(PG 초기화 스크립트는 빈 볼륨에서만 돈다)
-  #   objstore-datanode   데이터 노드(Go). 볼륨 파일 + 노드 로컬 SQLite
+  #   objstore-placement  배치 서비스(Go). 하트비트·복제 그룹·쓰기 배정
+  #   objstore-datanode-N 데이터 노드(Go). 볼륨 파일 + 노드 로컬 SQLite, 주→부 복제
   #   objectStorage       API 서비스(Spring Boot). 스키마(Flyway)·기본 버킷은 기동할 때 맞춘다
   objectStorage-init:
     image: pgvector/pgvector:pg16
@@ -206,23 +218,126 @@ services:
     networks:
       - minidrive
 
-  objstore-datanode:
+  # ── 데이터 노드 4개(zone a~d)와 배치 서비스 (spec/objstore-design.md 10절) ──
+  # 3중 복제 그룹을 서로 다른 zone 의 노드로 만든다. 노드가 4개라 그룹마다 한 노드가 빠지므로, 노드 하나가
+  # 죽어도 그 노드가 없는 그룹으로 계속 쓸 수 있다(3개면 모든 그룹이 그 노드를 포함해 쓰기가 멈춘다).
+  # 한 호스트의 한 디스크라 실제 장애 도메인 분리는 아니다 — 구조와 동작을 배우는 구성이다.
+  objstore-placement:
+    build: ../objstore/placement
+    image: objstore-placement:latest
+    expose:
+      - "8081"
+    environment:
+      PLACEMENT_TOKEN: ${OBJSTORE_DATANODE_TOKEN:?deploy/.env 에 OBJSTORE_DATANODE_TOKEN 을 넣는다}
+      PLACEMENT_REPLICAS: ${PLACEMENT_REPLICAS:-3}
+      PLACEMENT_GROUPS: ${PLACEMENT_GROUPS:-4}
+    volumes:
+      - objstore_placement:/data
+    healthcheck:
+      test: ["CMD", "/placement", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 128M
+    networks:
+      - minidrive
+
+  objstore-datanode-1:
+    # 1번 노드는 3차 전 단일 노드의 볼륨(objstore_data)을 그대로 쓴다 — 그 데이터가 그룹 1 이 된다(spec 10.4절)
     build: ../objstore/datanode
     image: objstore-datanode:latest
-    # 8080 호스트 비노출 — API 서비스만 부른다(공유 토큰 인증)
     expose:
       - "8080"
     environment:
-      DATANODE_TOKEN: ${OBJSTORE_DATANODE_TOKEN:?deploy/.env 에 OBJSTORE_DATANODE_TOKEN 을 넣는다}
-      # 쓰레기 비율이 기준 이상인 봉인 볼륨을 주기적으로 압축한다(spec/objstore-design.md 9.2절)
-      DATANODE_VOLUME_MAX: ${DATANODE_VOLUME_MAX:-1073741824}   # 볼륨 봉인 크기(바이트)
-      DATANODE_COMPACT_INTERVAL: ${DATANODE_COMPACT_INTERVAL:-1h}
-      DATANODE_COMPACT_MIN_GARBAGE: ${DATANODE_COMPACT_MIN_GARBAGE:-0.5}
-      # 살아 있는 needle 을 다시 읽어 CRC·헤더를 확인한다(spec 9.5절). 디스크를 나눠 쓰게 속도를 묶는다
-      DATANODE_SCRUB_INTERVAL: ${DATANODE_SCRUB_INTERVAL:-24h}
-      DATANODE_SCRUB_RATE_MB: ${DATANODE_SCRUB_RATE_MB:-50}
+      <<: *datanode-env
+      DATANODE_ID: dn1
+      DATANODE_ZONE: a
+      DATANODE_PUBLIC_URL: http://objstore-datanode-1:8080
     volumes:
       - objstore_data:/data
+    healthcheck:
+      test: ["CMD", "/datanode", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+    networks:
+      - minidrive
+
+  objstore-datanode-2:
+    build: ../objstore/datanode
+    image: objstore-datanode:latest
+    expose:
+      - "8080"
+    environment:
+      <<: *datanode-env
+      DATANODE_ID: dn2
+      DATANODE_ZONE: b
+      DATANODE_PUBLIC_URL: http://objstore-datanode-2:8080
+    volumes:
+      - objstore_data_2:/data
+    healthcheck:
+      test: ["CMD", "/datanode", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+    networks:
+      - minidrive
+
+  objstore-datanode-3:
+    build: ../objstore/datanode
+    image: objstore-datanode:latest
+    expose:
+      - "8080"
+    environment:
+      <<: *datanode-env
+      DATANODE_ID: dn3
+      DATANODE_ZONE: c
+      DATANODE_PUBLIC_URL: http://objstore-datanode-3:8080
+    volumes:
+      - objstore_data_3:/data
+    healthcheck:
+      test: ["CMD", "/datanode", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+    networks:
+      - minidrive
+
+  objstore-datanode-4:
+    build: ../objstore/datanode
+    image: objstore-datanode:latest
+    expose:
+      - "8080"
+    environment:
+      <<: *datanode-env
+      DATANODE_ID: dn4
+      DATANODE_ZONE: d
+      DATANODE_PUBLIC_URL: http://objstore-datanode-4:8080
+    volumes:
+      - objstore_data_4:/data
     healthcheck:
       test: ["CMD", "/datanode", "healthcheck"]
       interval: 10s
@@ -248,8 +363,8 @@ services:
       OBJSTORE_DB: ${OBJSTORE_DB:-objstore}
       OBJSTORE_DB_USER: ${POSTGRES_USER:-postgres}
       OBJSTORE_DB_PASSWORD: ${POSTGRES_PASSWORD}
-      OBJSTORE_DATANODE_URL: http://objstore-datanode:8080
-      OBJSTORE_DATANODE_TOKEN: ${OBJSTORE_DATANODE_TOKEN:?deploy/.env 에 OBJSTORE_DATANODE_TOKEN 을 넣는다}
+      OBJSTORE_PLACEMENT_URL: http://objstore-placement:8081
+      OBJSTORE_CLUSTER_TOKEN: ${OBJSTORE_DATANODE_TOKEN:?deploy/.env 에 OBJSTORE_DATANODE_TOKEN 을 넣는다}
       # backend 와 같은 키 쌍이 유일한 관리자 identity 다. 익명 요청은 403 — 게이트웨이 모델(매 요청 인가)이
       # 내부 네트워크에서 우회되지 않는다(PRD 7). 기본 버킷은 기동할 때 없으면 만든다.
       S3_ACCESS_KEY: ${S3_ACCESS_KEY}
@@ -263,7 +378,7 @@ services:
     depends_on:
       objectStorage-init:
         condition: service_completed_successfully
-      objstore-datanode:
+      objstore-placement:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/health"]
@@ -342,6 +457,10 @@ services:
 
 volumes:
   objstore_data:
+  objstore_data_2:
+  objstore_data_3:
+  objstore_data_4:
+  objstore_placement:
   pg_data:
   redis_data:
 

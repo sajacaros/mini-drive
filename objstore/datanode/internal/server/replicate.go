@@ -39,7 +39,8 @@ func NewReplicator(token string) *Replicator {
 
 // replicateAll 은 모든 부 노드에 병렬로 복제하고, 하나라도 실패하면 이미 성공한 부 노드의 사본을 지운다.
 // 주 노드 사본은 호출자가 지운다 — 모든 사본이 있어야 성공이다(강한 일관성, spec 10.3절).
-func (rp *Replicator) replicateAll(ctx context.Context, st *store.Store, info store.BlobInfo, replicas []string) error {
+// 실패하면 실패한 부 노드 주소도 돌려준다 — API 가 배치 서비스에 알려 그 노드가 든 그룹을 쓰기 배정에서 뺀다.
+func (rp *Replicator) replicateAll(ctx context.Context, st *store.Store, info store.BlobInfo, replicas []string) ([]string, error) {
 	var wg sync.WaitGroup
 	errs := make([]error, len(replicas))
 	for i, base := range replicas {
@@ -51,14 +52,17 @@ func (rp *Replicator) replicateAll(ctx context.Context, st *store.Store, info st
 	}
 	wg.Wait()
 	if err := errors.Join(errs...); err != nil {
+		var failed []string
 		for i, base := range replicas {
 			if errs[i] == nil {
 				rp.deleteFrom(base, info.ID)
+			} else {
+				failed = append(failed, base)
 			}
 		}
-		return err
+		return failed, err
 	}
-	return nil
+	return nil, nil
 }
 
 func (rp *Replicator) replicate(ctx context.Context, st *store.Store, info store.BlobInfo, base string) error {

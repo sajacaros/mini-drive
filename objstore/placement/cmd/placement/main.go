@@ -10,7 +10,7 @@
 //	PLACEMENT_TOKEN           클러스터 공유 토큰. 비어 있으면 기동하지 않는다
 //	PLACEMENT_REPLICAS        그룹 크기(복제 수), 기본 3
 //	PLACEMENT_GROUPS          유지할 그룹 수, 기본 3
-//	PLACEMENT_NODE_TIMEOUT    하트비트가 이만큼 없으면 다운, 기본 30s
+//	PLACEMENT_NODE_TIMEOUT    하트비트가 이만큼 없으면 다운, 기본 15s
 //	PLACEMENT_STARTUP_GRACE   기동 후 이 시간 동안은 새 그룹을 만들지 않는다, 기본 20s
 package main
 
@@ -71,7 +71,7 @@ func serve(log *slog.Logger) error {
 	if cfg.DesiredGroups, err = strconv.Atoi(env("PLACEMENT_GROUPS", "3")); err != nil {
 		return fmt.Errorf("PLACEMENT_GROUPS: %w", err)
 	}
-	if cfg.NodeTimeout, err = time.ParseDuration(env("PLACEMENT_NODE_TIMEOUT", "30s")); err != nil {
+	if cfg.NodeTimeout, err = time.ParseDuration(env("PLACEMENT_NODE_TIMEOUT", "15s")); err != nil {
 		return fmt.Errorf("PLACEMENT_NODE_TIMEOUT: %w", err)
 	}
 	if cfg.StartupGrace, err = time.ParseDuration(env("PLACEMENT_STARTUP_GRACE", "20s")); err != nil {

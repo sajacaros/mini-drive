@@ -125,10 +125,12 @@ func (s *Server) put(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if replicas := parseReplicas(r.Header.Get(ReplicasHeader)); len(replicas) > 0 {
-		if err := s.replicator.replicateAll(r.Context(), s.store, info, replicas); err != nil {
+		if failed, err := s.replicator.replicateAll(r.Context(), s.store, info, replicas); err != nil {
 			s.store.Delete(info.ID)
 			s.log.Error("복제 실패 — 주 사본을 지웠다", "blob", info.ID.String(), "err", err)
-			writeError(w, http.StatusBadGateway, "복제 실패: "+err.Error())
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadGateway)
+			json.NewEncoder(w).Encode(map[string]any{"error": "복제 실패: " + err.Error(), "failed_replicas": failed})
 			return
 		}
 	}

@@ -27,13 +27,16 @@ class BlobReferencesPersistenceAdapter implements BlobReferences {
         if (ids.isEmpty()) {
             return Set.of();
         }
+        // UUID 는 그룹과 상관없이 유일하므로 UUID 로 찾고, 주소(그룹 포함)로 돌려준다.
         @SuppressWarnings("unchecked")
-        List<UUID> found = entityManager.createNativeQuery("""
-                        select blob_id from object_segments where blob_id in (:ids)
+        List<Object[]> found = entityManager.createNativeQuery("""
+                        select group_id, blob_id from object_segments where blob_id in (:ids)
                         union
-                        select blob_id from part_segments where blob_id in (:ids)""", UUID.class)
+                        select group_id, blob_id from part_segments where blob_id in (:ids)""")
                 .setParameter("ids", ids.stream().map(BlobId::value).toList())
                 .getResultList();
-        return found.stream().map(BlobId::new).collect(Collectors.toSet());
+        return found.stream()
+                .map(row -> new BlobId(((Number) row[0]).intValue(), (UUID) row[1]))
+                .collect(Collectors.toSet());
     }
 }

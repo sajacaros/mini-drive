@@ -35,6 +35,7 @@ objstore:
   credentials:
     access-key: ${S3_ACCESS_KEY:}
     secret-key: ${S3_SECRET_KEY:}
-  datanode:
-    url: ${OBJSTORE_DATANODE_URL:http://localhost:8080}
-    token: ${OBJSTORE_DATANODE_TOKEN:}
+  # 데이터 라우팅(spec 10.3절): 배치 서비스에서 그룹을 받아 데이터 노드에 쓰고 읽는다
+  cluster:
+    placement-url: ${OBJSTORE_PLACEMENT_URL:http://localhost:8081}
+    token: ${OBJSTORE_CLUSTER_TOKEN:}

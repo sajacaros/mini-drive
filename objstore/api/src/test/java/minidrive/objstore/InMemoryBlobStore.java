@@ -38,7 +38,7 @@ public class InMemoryBlobStore implements BlobStore {
             if (data.length != length) {
                 throw new ObjstoreException(ErrorType.STORAGE_UNAVAILABLE, "본문이 짧다");
             }
-            BlobId id = new BlobId(UUID.randomUUID());
+            BlobId id = new BlobId(BlobId.LEGACY_GROUP, UUID.randomUUID());
             blobs.put(id, data);
             createdAt.put(id, clock.instant());
             return id;
