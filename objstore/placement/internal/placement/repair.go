@@ -12,9 +12,13 @@ import (
 //     그 전에는 돌아온 노드의 사본도 마지막 보루일 수 있다.
 
 // SyncInstruction 은 Syncing 구성원이 할 일이다: group 의 blob 을 source(동기화된 구성원)에서 끌어와 채운다.
+// 소거 코드 그룹이면 복사가 아니라 재구성이다 — Members(조각 순서) 의 다른 조각으로 자기 조각(Shard)을 계산한다.
 type SyncInstruction struct {
-	Group  uint32 `json:"group"`
-	Source string `json:"source"`
+	Group   uint32   `json:"group"`
+	Source  string   `json:"source"`
+	Scheme  string   `json:"scheme,omitempty"`
+	Shard   int      `json:"shard,omitempty"`
+	Members []string `json:"members,omitempty"`
 }
 
 // HeartbeatReply 는 하트비트에 대한 지시다.
@@ -71,7 +75,7 @@ func (s *Service) replaceLostMembers() error {
 // fillUnderReplicated 는 구성원이 모자란 그룹(노드가 적을 때 받아들인 그룹)에 Syncing 구성원을 더한다.
 func (s *Service) fillUnderReplicated() error {
 	for _, g := range s.sortedGroups() {
-		for len(g.Members) < s.cfg.Replicas {
+		for len(g.Members) < s.groupSize(g) {
 			extra := s.pickNodes(s.otherMembers(g, -1), 1)
 			if len(extra) == 0 {
 				break
@@ -89,13 +93,22 @@ func (s *Service) fillUnderReplicated() error {
 func (s *Service) instructionsFor(n *Node) HeartbeatReply {
 	reply := HeartbeatReply{DropGroups: []uint32{}, Sync: []SyncInstruction{}}
 	for _, g := range s.sortedGroups() {
-		for _, m := range g.Members {
+		for position, m := range g.Members {
 			if m.NodeID != n.ID || m.State != Syncing {
 				continue
 			}
-			if source := s.syncSource(g); source != "" {
-				reply.Sync = append(reply.Sync, SyncInstruction{Group: g.ID, Source: source})
+			source := s.syncSource(g)
+			if source == "" {
+				continue
 			}
+			in := SyncInstruction{Group: g.ID, Source: source}
+			if g.Scheme == SchemeEC {
+				in.Scheme, in.Shard = SchemeEC, position
+				for _, member := range g.Members {
+					in.Members = append(in.Members, urlOf(s.nodes[member.NodeID]))
+				}
+			}
+			reply.Sync = append(reply.Sync, in)
 		}
 	}
 	for id, count := range n.Groups {
@@ -135,7 +148,7 @@ func (s *Service) syncSource(g *Group) string {
 }
 
 func (s *Service) fullyInSync(g *Group) bool {
-	if len(g.Members) < s.cfg.Replicas {
+	if len(g.Members) < s.groupSize(g) {
 		return false
 	}
 	for _, m := range g.Members {

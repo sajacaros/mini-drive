@@ -13,6 +13,8 @@
 //	PLACEMENT_NODE_TIMEOUT    하트비트가 이만큼 없으면 다운, 기본 15s
 //	PLACEMENT_STARTUP_GRACE   기동 후 이 시간 동안은 새 그룹을 만들지 않는다, 기본 20s
 //	PLACEMENT_REPLACE_AFTER   이만큼 다운인 구성원은 대체하고 재복제한다, 기본 5m
+//	PLACEMENT_EC_GROUPS       유지할 소거 코드(4+2) 그룹 수, 기본 0
+//	PLACEMENT_EC_MIN_SIZE     이 크기 이상의 blob 은 소거 코드 그룹에 쓴다, 기본 1048576
 package main
 
 import (
@@ -80,6 +82,12 @@ func serve(log *slog.Logger) error {
 	}
 	if cfg.ReplaceAfter, err = time.ParseDuration(env("PLACEMENT_REPLACE_AFTER", "5m")); err != nil {
 		return fmt.Errorf("PLACEMENT_REPLACE_AFTER: %w", err)
+	}
+	if cfg.ECGroups, err = strconv.Atoi(env("PLACEMENT_EC_GROUPS", "0")); err != nil {
+		return fmt.Errorf("PLACEMENT_EC_GROUPS: %w", err)
+	}
+	if cfg.ECMinSize, err = strconv.ParseInt(env("PLACEMENT_EC_MIN_SIZE", "1048576"), 10, 64); err != nil {
+		return fmt.Errorf("PLACEMENT_EC_MIN_SIZE: %w", err)
 	}
 	dir := env("PLACEMENT_DATA_DIR", "/data")
 	if err := os.MkdirAll(dir, 0o755); err != nil {

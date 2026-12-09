@@ -66,7 +66,7 @@ func TestCreatesGroupsAcrossZonesWithRotatingPrimaries(t *testing.T) {
 	}
 	seen := map[uint32]bool{}
 	for i := 0; i < 6; i++ {
-		a, err := s.Assign()
+		a, err := s.Assign(0)
 		if err != nil || len(a.Replicas) != 2 {
 			t.Fatalf("%+v %v", a, err)
 		}
@@ -83,13 +83,13 @@ func TestDownNodeMakesItsGroupsUnwritable(t *testing.T) {
 	for _, n := range [][2]string{{"dn1", "a"}, {"dn2", "b"}, {"dn3", "c"}} {
 		beat(t, s, n[0], n[1], nil)
 	}
-	if _, err := s.Assign(); err != nil {
+	if _, err := s.Assign(0); err != nil {
 		t.Fatal(err)
 	}
 	clock.advance(31 * time.Second)
 	beat(t, s, "dn1", "a", nil)
 	beat(t, s, "dn2", "b", nil) // dn3 는 조용하다
-	if _, err := s.Assign(); !errors.Is(err, ErrNoWritableGroup) {
+	if _, err := s.Assign(0); !errors.Is(err, ErrNoWritableGroup) {
 		t.Fatalf("다운 노드가 든 그룹에 배정했다: %v", err)
 	}
 	g := s.Map().Groups[0]
@@ -154,7 +154,7 @@ func TestSuspectedNodeLeavesWriteRotationUntilNextHeartbeat(t *testing.T) {
 	if !s.Suspect("http://dn2") || s.Suspect("http://unknown") {
 		t.Fatal("알려진 주소만 의심한다")
 	}
-	if _, err := s.Assign(); !errors.Is(err, ErrNoWritableGroup) {
+	if _, err := s.Assign(0); !errors.Is(err, ErrNoWritableGroup) {
 		t.Fatalf("의심받는 노드가 든 그룹에 배정했다: %v", err)
 	}
 	if m := s.Map().Groups[0].Members; !m[1].Suspect || !m[1].Up {
@@ -162,7 +162,7 @@ func TestSuspectedNodeLeavesWriteRotationUntilNextHeartbeat(t *testing.T) {
 	}
 	clock.advance(time.Second)
 	beat(t, s, "dn2", "b", nil) // 살아 있었다 — 하트비트가 의심을 지운다
-	if _, err := s.Assign(); err != nil {
+	if _, err := s.Assign(0); err != nil {
 		t.Fatalf("하트비트 뒤에도 배정하지 않는다: %v", err)
 	}
 }

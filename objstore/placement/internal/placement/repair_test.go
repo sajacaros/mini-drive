@@ -58,7 +58,7 @@ func TestLostMemberIsReplacedAndResynced(t *testing.T) {
 	if st := memberStates(s, 1); st["dn4"] != Syncing || st["dn3"] != "" {
 		t.Fatalf("대체되지 않았다 %v", st)
 	}
-	if _, err := s.Assign(); err == nil {
+	if _, err := s.Assign(0); err == nil {
 		t.Fatal("채우는 중인 그룹에 쓰기를 배정했다")
 	}
 
@@ -70,7 +70,7 @@ func TestLostMemberIsReplacedAndResynced(t *testing.T) {
 	if len(r.Sync) != 0 || memberStates(s, 1)["dn4"] != InSync {
 		t.Fatalf("동기화 완료 반영 %+v %v", r, memberStates(s, 1))
 	}
-	if a, err := s.Assign(); err != nil || a.Group != 1 {
+	if a, err := s.Assign(0); err != nil || a.Group != 1 {
 		t.Fatalf("다시 쓸 수 있어야 한다 %+v %v", a, err)
 	}
 }
@@ -117,11 +117,11 @@ func TestAdoptedLegacyGroupBecomesWritableAfterResync(t *testing.T) {
 		}
 	}
 	reply(t, s, "dn2", "b", map[uint32]int{1: 42}, 1)
-	if _, err := s.Assign(); err == nil {
+	if _, err := s.Assign(0); err == nil {
 		t.Fatal("한 구성원이 아직 채우는 중인데 쓰기를 배정했다")
 	}
 	reply(t, s, "dn3", "c", map[uint32]int{1: 42}, 1)
-	if a, err := s.Assign(); err != nil || a.Group != 1 {
+	if a, err := s.Assign(0); err != nil || a.Group != 1 {
 		t.Fatalf("%+v %v", a, err)
 	}
 }
