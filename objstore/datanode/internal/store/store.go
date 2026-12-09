@@ -1,0 +1,435 @@
+package store
+
+import (
+	"bytes"
+	"database/sql"
+	"errors"
+	"fmt"
+	"hash"
+	"hash/crc32"
+	"io"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+var (
+	ErrNotFound  = errors.New("blob 이 없다")
+	ErrShortBody = errors.New("본문이 선언한 길이보다 짧다")
+	ErrTooLarge  = errors.New("blob 이 허용 크기를 넘는다")
+	ErrChecksum  = errors.New("blob 체크섬이 맞지 않는다(데이터 손상)")
+	ErrCorrupt   = errors.New("볼륨 파일이 매핑보다 짧다(데이터 손실)")
+)
+
+// Options 는 저장 엔진 설정이다. 0 값은 기본값을 쓴다.
+type Options struct {
+	// VolumeMax 를 넘으면 볼륨을 봉인하고 새 볼륨을 연다(교재의 "수 GB 에서 봉인"). 기본 1 GiB.
+	VolumeMax int64
+	// MaxBlob 은 blob 하나의 상한. S3 의 PutObject·UploadPart 상한과 같은 5 GiB 가 기본.
+	MaxBlob int64
+	// MemSpool 이하 크기의 본문은 임시 파일 대신 메모리에 받는다. 기본 8 MiB.
+	MemSpool int64
+}
+
+func (o *Options) fill() {
+	if o.VolumeMax <= 0 {
+		o.VolumeMax = 1 << 30
+	}
+	if o.MaxBlob <= 0 {
+		o.MaxBlob = 5 << 30
+	}
+	if o.MemSpool <= 0 {
+		o.MemSpool = 8 << 20
+	}
+}
+
+// BlobInfo 는 저장된 blob 의 요약이다. PUT 응답으로 그대로 나간다.
+type BlobInfo struct {
+	ID     BlobID
+	Size   int64
+	CRC32C uint32
+}
+
+// OpenReport 는 Open 이 기동 중 바로잡은 것을 알려 준다(로그용).
+type OpenReport struct {
+	TruncatedVolume uint32 // 0 이면 없음
+	TruncatedBytes  int64
+}
+
+type activeVolume struct {
+	id   uint32
+	f    *os.File
+	size int64
+}
+
+// Store 는 데이터 노드 하나의 저장 엔진이다. 메서드는 여러 고루틴에서 동시에 불러도 된다.
+type Store struct {
+	dir  string
+	opts Options
+	db   *sql.DB
+
+	// mu 는 쓰기를 직렬화한다 — 한 볼륨 파일에 needle 이 차례로 붙어야 하기 때문이다(교재: 쓰기는 직렬).
+	// 본문은 잠금 밖에서 먼저 받아 두므로 잠금은 "이어 붙이기 + fsync + 매핑 커밋" 동안만 쥔다.
+	mu     sync.Mutex
+	active *activeVolume
+
+	// readers 는 볼륨별 읽기용 파일 핸들. ReadAt 은 동시 호출에 안전하다.
+	readersMu sync.RWMutex
+	readers   map[uint32]*os.File
+}
+
+func volumePath(dir string, id uint32) string {
+	return filepath.Join(dir, "volumes", fmt.Sprintf("%08d.dat", id))
+}
+
+func dbPath(dir string) string { return filepath.Join(dir, "data.db") }
+
+func openDB(path string) (*sql.DB, error) {
+	dsn := "file:" + path +
+		"?_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=busy_timeout(5000)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	const schema = `
+CREATE TABLE IF NOT EXISTS volumes (
+  volume_id INTEGER PRIMARY KEY,
+  size      INTEGER NOT NULL,          -- 매핑에 커밋된 needle 들의 끝. 파일이 이보다 길면 꼬리는 쓰다 만 것이다.
+  sealed    INTEGER NOT NULL DEFAULT 0
+);
+-- 교재 표 3·4 의 object_mapping. 이름은 blob 으로 바꿨다(데이터 노드는 객체를 모른다).
+CREATE TABLE IF NOT EXISTS blobs (
+  blob_id    TEXT PRIMARY KEY,
+  volume_id  INTEGER NOT NULL,
+  offset     INTEGER NOT NULL,          -- needle 시작 위치
+  length     INTEGER NOT NULL,          -- 데이터 바이트 수
+  crc32c     INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  deleted_at INTEGER                    -- 삭제 표시. 공간 회수는 2차 GC 가 한다.
+);
+CREATE INDEX IF NOT EXISTS blobs_volume ON blobs(volume_id);`
+	if _, err := db.Exec(schema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("data.db 스키마: %w", err)
+	}
+	return db, nil
+}
+
+// Open 은 dir 의 저장 엔진을 연다. 없으면 만든다. 쓰다 만 볼륨 꼬리는 잘라 낸다.
+func Open(dir string, opts Options) (*Store, OpenReport, error) {
+	opts.fill()
+	var rep OpenReport
+	for _, sub := range []string{"volumes", "tmp"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+			return nil, rep, err
+		}
+	}
+	// 지난 실행이 남긴 스풀 파일은 아무도 쓰지 않는다.
+	if ents, err := os.ReadDir(filepath.Join(dir, "tmp")); err == nil {
+		for _, e := range ents {
+			os.Remove(filepath.Join(dir, "tmp", e.Name()))
+		}
+	}
+	db, err := openDB(dbPath(dir))
+	if err != nil {
+		return nil, rep, err
+	}
+	s := &Store{dir: dir, opts: opts, db: db, readers: map[uint32]*os.File{}}
+
+	var id uint32
+	var size int64
+	err = db.QueryRow(`SELECT volume_id, size FROM volumes WHERE sealed = 0 ORDER BY volume_id DESC LIMIT 1`).Scan(&id, &size)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		var maxID sql.NullInt64
+		if err := db.QueryRow(`SELECT MAX(volume_id) FROM volumes`).Scan(&maxID); err != nil {
+			db.Close()
+			return nil, rep, err
+		}
+		id = uint32(maxID.Int64) + 1
+		if _, err := db.Exec(`INSERT INTO volumes(volume_id, size) VALUES (?, 0)`, id); err != nil {
+			db.Close()
+			return nil, rep, err
+		}
+		size = 0
+	case err != nil:
+		db.Close()
+		return nil, rep, err
+	}
+
+	f, err := os.OpenFile(volumePath(dir, id), os.O_RDWR|os.O_CREATE, 0o644)
+	if err != nil {
+		db.Close()
+		return nil, rep, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		db.Close()
+		return nil, rep, err
+	}
+	switch {
+	case st.Size() > size:
+		// 이어 붙이고 매핑을 커밋하기 전에 죽은 흔적이다. 그 blob 은 응답을 못 받았으니 버려도 된다.
+		if err := f.Truncate(size); err != nil {
+			f.Close()
+			db.Close()
+			return nil, rep, err
+		}
+		rep.TruncatedVolume, rep.TruncatedBytes = id, st.Size()-size
+	case st.Size() < size:
+		f.Close()
+		db.Close()
+		return nil, rep, fmt.Errorf("%w: 볼륨 %d 파일 %d < 매핑 %d", ErrCorrupt, id, st.Size(), size)
+	}
+	s.active = &activeVolume{id: id, f: f, size: size}
+	return s, rep, nil
+}
+
+// Close 는 모든 파일과 DB 를 닫는다.
+func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.readersMu.Lock()
+	defer s.readersMu.Unlock()
+	var errs []error
+	if s.active != nil {
+		errs = append(errs, s.active.f.Close())
+		s.active = nil
+	}
+	for id, f := range s.readers {
+		errs = append(errs, f.Close())
+		delete(s.readers, id)
+	}
+	errs = append(errs, s.db.Close())
+	return errors.Join(errs...)
+}
+
+// Ping 은 헬스체크용이다.
+func (s *Store) Ping() error { return s.db.Ping() }
+
+// spool 은 잠금 밖에서 본문을 받아 두는 곳이다. 받으면서 CRC 를 계산한다.
+type spool struct {
+	mem  []byte
+	file *os.File
+}
+
+func (sp *spool) reader() io.Reader {
+	if sp.file != nil {
+		return io.NewSectionReader(sp.file, 0, 1<<62)
+	}
+	return bytes.NewReader(sp.mem)
+}
+
+func (sp *spool) close() {
+	if sp.file != nil {
+		name := sp.file.Name()
+		sp.file.Close()
+		os.Remove(name)
+	}
+}
+
+func (s *Store) receive(r io.Reader, size int64) (*spool, uint32, error) {
+	h := crc32.New(crcTable)
+	if size <= s.opts.MemSpool {
+		buf := make([]byte, size)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return nil, 0, fmt.Errorf("%w: %v", ErrShortBody, err)
+		}
+		h.Write(buf)
+		return &spool{mem: buf}, h.Sum32(), nil
+	}
+	f, err := os.CreateTemp(filepath.Join(s.dir, "tmp"), "spool-*")
+	if err != nil {
+		return nil, 0, err
+	}
+	sp := &spool{file: f}
+	n, err := io.CopyN(io.MultiWriter(f, h), r, size)
+	if err != nil || n != size {
+		sp.close()
+		return nil, 0, fmt.Errorf("%w: %d/%d 바이트에서 %v", ErrShortBody, n, size, err)
+	}
+	return sp, h.Sum32(), nil
+}
+
+// Put 은 r 에서 정확히 size 바이트를 읽어 새 blob 으로 저장한다.
+// 반환되면 데이터는 fsync 됐고 매핑도 커밋됐다.
+func (s *Store) Put(r io.Reader, size int64) (BlobInfo, error) {
+	if size < 0 || size > s.opts.MaxBlob {
+		return BlobInfo{}, ErrTooLarge
+	}
+	sp, crc, err := s.receive(r, size)
+	if err != nil {
+		return BlobInfo{}, err
+	}
+	defer sp.close()
+
+	id := NewBlobID()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.active == nil {
+		return BlobInfo{}, errors.New("저장 엔진이 닫혔다")
+	}
+
+	n := needleSize(size)
+	if s.active.size > 0 && s.active.size+n > s.opts.VolumeMax {
+		if err := s.rollover(); err != nil {
+			return BlobInfo{}, err
+		}
+	}
+	v := s.active
+	off := v.size
+	if err := s.appendNeedle(v.f, off, id, size, crc, sp.reader()); err != nil {
+		v.f.Truncate(off) // 쓰다 만 꼬리를 되돌린다. 실패해도 다음 기동 때 잘린다.
+		return BlobInfo{}, err
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		v.f.Truncate(off)
+		return BlobInfo{}, err
+	}
+	_, err1 := tx.Exec(`INSERT INTO blobs(blob_id, volume_id, offset, length, crc32c, created_at) VALUES (?,?,?,?,?,?)`,
+		id.String(), v.id, off, size, crc, time.Now().UnixMilli())
+	_, err2 := tx.Exec(`UPDATE volumes SET size = ? WHERE volume_id = ?`, off+n, v.id)
+	if err := errors.Join(err1, err2); err != nil {
+		tx.Rollback()
+		v.f.Truncate(off)
+		return BlobInfo{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		v.f.Truncate(off)
+		return BlobInfo{}, err
+	}
+	v.size = off + n
+	if v.size >= s.opts.VolumeMax {
+		// 다 찬 볼륨은 바로 봉인해 둔다. 실패해도 다음 Put 이 다시 시도한다.
+		_ = s.rollover()
+	}
+	return BlobInfo{ID: id, Size: size, CRC32C: crc}, nil
+}
+
+func (s *Store) appendNeedle(f *os.File, off int64, id BlobID, size int64, crc uint32, body io.Reader) error {
+	if _, err := f.WriteAt(encodeHeader(id, size), off); err != nil {
+		return err
+	}
+	w := io.NewOffsetWriter(f, dataOffset(off))
+	if n, err := io.CopyN(w, body, size); err != nil || n != size {
+		return fmt.Errorf("볼륨 쓰기: %d/%d 바이트, %v", n, size, err)
+	}
+	if _, err := f.WriteAt(encodeFooter(crc, size), dataOffset(off)+size); err != nil {
+		return err
+	}
+	return f.Sync()
+}
+
+// rollover 는 현재 쓰기 볼륨을 봉인하고 새 볼륨을 연다. s.mu 를 쥔 채로 부른다.
+func (s *Store) rollover() error {
+	old := s.active
+	next := old.id + 1
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	_, err1 := tx.Exec(`UPDATE volumes SET sealed = 1 WHERE volume_id = ?`, old.id)
+	_, err2 := tx.Exec(`INSERT INTO volumes(volume_id, size) VALUES (?, 0)`, next)
+	if err := errors.Join(err1, err2); err != nil {
+		tx.Rollback()
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	// 커밋 뒤 파일 생성 전에 죽어도, Open 이 크기 0 짜리 볼륨 파일을 새로 만든다.
+	f, err := os.OpenFile(volumePath(s.dir, next), os.O_RDWR|os.O_CREATE, 0o644)
+	if err != nil {
+		return err
+	}
+	old.f.Close()
+	s.active = &activeVolume{id: next, f: f}
+	return nil
+}
+
+func (s *Store) reader(volume uint32) (*os.File, error) {
+	s.readersMu.RLock()
+	f := s.readers[volume]
+	s.readersMu.RUnlock()
+	if f != nil {
+		return f, nil
+	}
+	s.readersMu.Lock()
+	defer s.readersMu.Unlock()
+	if f = s.readers[volume]; f != nil {
+		return f, nil
+	}
+	f, err := os.Open(volumePath(s.dir, volume))
+	if err != nil {
+		return nil, err
+	}
+	s.readers[volume] = f
+	return f, nil
+}
+
+// Blob 은 읽기용 핸들이다. 닫을 필요가 없다(파일 핸들은 Store 가 관리).
+type Blob struct {
+	ID     BlobID
+	Size   int64
+	CRC32C uint32
+	f      *os.File
+	start  int64 // 볼륨 안 데이터 시작 위치
+}
+
+// Get 은 blob 을 찾는다. 없거나 삭제됐으면 ErrNotFound.
+func (s *Store) Get(id BlobID) (*Blob, error) {
+	var vol uint32
+	var off, length int64
+	var crc uint32
+	err := s.db.QueryRow(`SELECT volume_id, offset, length, crc32c FROM blobs WHERE blob_id = ? AND deleted_at IS NULL`,
+		id.String()).Scan(&vol, &off, &length, &crc)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	f, err := s.reader(vol)
+	if err != nil {
+		return nil, err
+	}
+	return &Blob{ID: id, Size: length, CRC32C: crc, f: f, start: dataOffset(off)}, nil
+}
+
+// Range 는 [start, end) 바이트를 읽는 Reader 다. 체크섬은 검증하지 않는다.
+func (b *Blob) Range(start, end int64) io.Reader {
+	return io.NewSectionReader(b.f, b.start+start, end-start)
+}
+
+// Verified 는 blob 전체를 읽으면서 끝에서 체크섬을 검증한다. 맞지 않으면 마지막 Read 가 ErrChecksum.
+func (b *Blob) Verified() io.Reader {
+	return &crcReader{r: b.Range(0, b.Size), h: crc32.New(crcTable), want: b.CRC32C}
+}
+
+type crcReader struct {
+	r    io.Reader
+	h    hash.Hash32
+	want uint32
+}
+
+func (c *crcReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.h.Write(p[:n])
+	if errors.Is(err, io.EOF) && c.h.Sum32() != c.want {
+		return n, ErrChecksum
+	}
+	return n, err
+}
+
+// Delete 는 blob 에 삭제 표시를 한다. 없어도 오류가 아니다. 공간은 2차 GC 가 회수한다.
+func (s *Store) Delete(id BlobID) error {
+	_, err := s.db.Exec(`UPDATE blobs SET deleted_at = ? WHERE blob_id = ? AND deleted_at IS NULL`,
+		time.Now().UnixMilli(), id.String())
+	return err
+}

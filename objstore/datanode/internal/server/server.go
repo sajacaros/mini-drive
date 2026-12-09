@@ -1,0 +1,217 @@
+// Package server 는 데이터 노드의 내부 HTTP API 다(spec/objstore-design.md 2.1절).
+//
+// 데이터 노드는 객체·버킷을 모르고 blob 만 안다. 호출자는 API 서비스 하나뿐이다.
+//
+//	PUT    /blobs        본문 저장 → 201 {"blob_id","size","crc32c"}
+//	GET    /blobs/{id}   200 또는 206(Range). 없으면 404
+//	HEAD   /blobs/{id}   GET 과 같은 헤더
+//	DELETE /blobs/{id}   삭제 표시. 없어도 204
+//	GET    /health       인증 없음
+package server
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/sajacaros/mini-drive/objstore/datanode/internal/store"
+)
+
+const TokenHeader = "X-Objstore-Token"
+
+type Server struct {
+	store *store.Store
+	token string
+	log   *slog.Logger
+}
+
+// New 는 핸들러를 만든다. token 이 비어 있으면 인증을 하지 않는다(테스트용).
+func New(st *store.Store, token string, log *slog.Logger) http.Handler {
+	s := &Server{store: st, token: token, log: log}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", s.health)
+	mux.HandleFunc("PUT /blobs", s.auth(s.put))
+	mux.HandleFunc("GET /blobs/{id}", s.auth(s.get))
+	mux.HandleFunc("HEAD /blobs/{id}", s.auth(s.get))
+	mux.HandleFunc("DELETE /blobs/{id}", s.auth(s.delete))
+	return mux
+}
+
+func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.token != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get(TokenHeader)), []byte(s.token)) != 1 {
+			writeError(w, http.StatusUnauthorized, "토큰이 없거나 틀렸다")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
+
+func (s *Server) health(w http.ResponseWriter, r *http.Request) {
+	if err := s.store.Ping(); err != nil {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	io.WriteString(w, `{"status":"ok"}`)
+}
+
+type putResponse struct {
+	BlobID string `json:"blob_id"`
+	Size   int64  `json:"size"`
+	CRC32C uint32 `json:"crc32c"`
+}
+
+func (s *Server) put(w http.ResponseWriter, r *http.Request) {
+	// 길이를 모르는 본문(chunked)은 받지 않는다 — 크기를 알아야 볼륨 자리를 정하고 짧은 본문을 잡는다.
+	if r.ContentLength < 0 {
+		writeError(w, http.StatusLengthRequired, "Content-Length 가 필요하다")
+		return
+	}
+	info, err := s.store.Put(r.Body, r.ContentLength)
+	switch {
+	case errors.Is(err, store.ErrTooLarge):
+		writeError(w, http.StatusRequestEntityTooLarge, err.Error())
+		return
+	case errors.Is(err, store.ErrShortBody):
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	case err != nil:
+		s.log.Error("blob 저장 실패", "err", err)
+		writeError(w, http.StatusInternalServerError, "저장 실패")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	json.NewEncoder(w).Encode(putResponse{BlobID: info.ID.String(), Size: info.Size, CRC32C: info.CRC32C})
+}
+
+func (s *Server) lookup(w http.ResponseWriter, r *http.Request) (*store.Blob, bool) {
+	id, err := store.ParseBlobID(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "blob 이 없다")
+		return nil, false
+	}
+	b, err := s.store.Get(id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "blob 이 없다")
+		return nil, false
+	}
+	if err != nil {
+		s.log.Error("blob 조회 실패", "err", err)
+		writeError(w, http.StatusInternalServerError, "조회 실패")
+		return nil, false
+	}
+	return b, true
+}
+
+func (s *Server) get(w http.ResponseWriter, r *http.Request) {
+	b, ok := s.lookup(w, r)
+	if !ok {
+		return
+	}
+	h := w.Header()
+	h.Set("Content-Type", "application/octet-stream")
+	h.Set("Accept-Ranges", "bytes")
+	h.Set("X-Blob-Crc32c", strconv.FormatUint(uint64(b.CRC32C), 10))
+
+	start, end, partial, err := parseRange(r.Header.Get("Range"), b.Size)
+	if err != nil {
+		h.Set("Content-Range", fmt.Sprintf("bytes */%d", b.Size))
+		writeError(w, http.StatusRequestedRangeNotSatisfiable, err.Error())
+		return
+	}
+	h.Set("Content-Length", strconv.FormatInt(end-start, 10))
+	status := http.StatusOK
+	if partial {
+		h.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end-1, b.Size))
+		status = http.StatusPartialContent
+	}
+	w.WriteHeader(status)
+	if r.Method == http.MethodHead {
+		return
+	}
+
+	// 전체를 읽을 때만 체크섬을 검증한다. 헤더는 이미 나갔으므로, 손상이 드러나면 연결을 끊어
+	// 클라이언트가 온전한 응답으로 착각하지 않게 한다(Content-Length 만큼 오지 않음).
+	var body io.Reader
+	if partial {
+		body = b.Range(start, end)
+	} else {
+		body = b.Verified()
+	}
+	if _, err := io.Copy(w, body); err != nil {
+		if errors.Is(err, store.ErrChecksum) {
+			s.log.Error("체크섬 불일치 — 데이터 손상", "blob", b.ID.String())
+		}
+		panic(http.ErrAbortHandler)
+	}
+}
+
+func (s *Server) delete(w http.ResponseWriter, r *http.Request) {
+	id, err := store.ParseBlobID(r.PathValue("id"))
+	if err != nil {
+		w.WriteHeader(http.StatusNoContent) // 없는 것과 같다
+		return
+	}
+	if err := s.store.Delete(id); err != nil {
+		s.log.Error("blob 삭제 실패", "err", err)
+		writeError(w, http.StatusInternalServerError, "삭제 실패")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+var errBadRange = errors.New("Range 를 만족할 수 없다")
+
+// parseRange 는 단일 범위 "bytes=a-b", "bytes=a-", "bytes=-n" 을 [start,end) 로 바꾼다.
+// 헤더가 없거나 해석할 수 없는 형식(여러 범위 등)이면 전체(partial=false)를 준다 — RFC 9110 은
+// 이해하지 못한 Range 를 무시하도록 허용한다. 형식은 맞는데 범위를 만족할 수 없으면 errBadRange.
+func parseRange(hdr string, size int64) (start, end int64, partial bool, err error) {
+	spec, ok := strings.CutPrefix(strings.TrimSpace(hdr), "bytes=")
+	if !ok || strings.Contains(spec, ",") {
+		return 0, size, false, nil
+	}
+	a, bStr, ok := strings.Cut(strings.TrimSpace(spec), "-")
+	if !ok {
+		return 0, size, false, nil
+	}
+	if a == "" { // 끝에서 n 바이트
+		n, perr := strconv.ParseInt(bStr, 10, 64)
+		if perr != nil || n < 0 {
+			return 0, size, false, nil
+		}
+		if n == 0 || size == 0 {
+			return 0, 0, false, errBadRange
+		}
+		return max(size-n, 0), size, true, nil
+	}
+	first, perr := strconv.ParseInt(a, 10, 64)
+	if perr != nil || first < 0 {
+		return 0, size, false, nil
+	}
+	last := size - 1
+	if bStr != "" {
+		l, perr := strconv.ParseInt(bStr, 10, 64)
+		if perr != nil || l < first {
+			return 0, size, false, nil
+		}
+		last = min(l, size-1)
+	}
+	if first >= size {
+		return 0, 0, false, errBadRange
+	}
+	return first, last + 1, true, nil
+}

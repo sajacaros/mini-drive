@@ -1,0 +1,24 @@
+package minidrive.objstore.domain.error;
+
+/**
+ * 도메인이 거절하는 이유. S3 오류 코드·HTTP 상태로 바꾸는 일은 인바운드 어댑터가 맡는다.
+ */
+public enum ErrorType {
+    INVALID_BUCKET_NAME,
+    BUCKET_NOT_FOUND,
+    BUCKET_ALREADY_EXISTS,
+    INVALID_KEY,
+    OBJECT_NOT_FOUND,
+    UPLOAD_NOT_FOUND,
+    INVALID_PART,
+    INVALID_PART_ORDER,
+    PART_TOO_SMALL,
+    INVALID_PART_NUMBER,
+    RANGE_NOT_SATISFIABLE,
+    ENTITY_TOO_LARGE,
+    INCOMPLETE_BODY,
+    CONTENT_MD5_MISMATCH,
+    CONTENT_SHA256_MISMATCH,
+    INVALID_ARGUMENT,
+    STORAGE_UNAVAILABLE
+}
