@@ -1,5 +1,6 @@
 package minidrive.objstore.adapter.out.persistence;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import minidrive.objstore.application.port.out.MultipartRepository;
@@ -71,6 +72,14 @@ class MultipartPersistenceAdapter implements MultipartRepository {
     @Transactional
     public void delete(UploadId id) {
         uploads.deleteByUploadId(id.value());
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public List<UploadId> findInitiatedBefore(Instant initiatedBefore, int limit) {
+        return uploads.findUploadIdsInitiatedBefore(initiatedBefore, Limit.of(limit)).stream()
+                .map(UploadId::new)
+                .toList();
     }
 
     /** uploadId 가 맞아도 다른 버킷·키로 시작한 업로드면 없는 것으로 본다. */

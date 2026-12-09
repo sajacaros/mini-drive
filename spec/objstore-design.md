@@ -308,3 +308,11 @@ docker-compose.yml           objectStorage = objstore 가 기본(처음엔 docke
   진행 중/중단 멀티파트·잠금), 데이터 노드는 압축 중 읽기·쓰기 동시성(-race)·고아 파일 정리.
 - E2E(compose, 유예 0·볼륨 16 MiB): 객체 30개(90 MiB) 중 10개 삭제·10개 덮어쓰기 → 수집 2회로 blob 20개 삭제 →
   압축으로 **100 MiB → 40 MiB**(살아 있는 데이터와 같음), 남은 객체 20개 바이트 일치. 게이트웨이 스모크·Mini Drive 통합 6종 재통과.
+
+### 9.4 끝나지 않은 멀티파트 업로드 만료 (`feat/objstore-multipart-expiry`)
+
+진행 중인 업로드의 파트는 `part_segments` 가 가리키므로 쓰레기 수집이 건드리지 않는다. 버려진 업로드가 남기는
+공간은 업로드 자체를 중단해야 회수된다(S3 수명 주기의 AbortIncompleteMultipartUpload).
+- 시작한 지 `OBJSTORE_MULTIPART_EXPIRE_AFTER`(기본 7d) 가 지난 업로드를 중단한다. Mini Drive 는 재개 세션을 24h 뒤 스스로
+  abort 하므로 이건 그 정리가 실패했을 때의 안전망이다.
+- 정비 스케줄러가 **업로드 만료 → 쓰레기 수집** 순서로 돈다. 수동 실행 `POST /_objstore/expire-uploads`.

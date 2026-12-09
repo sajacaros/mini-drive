@@ -1,5 +1,6 @@
 package minidrive.objstore.application.port.out;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import minidrive.objstore.domain.multipart.MultipartUpload;
@@ -24,4 +25,7 @@ public interface MultipartRepository {
     List<Part> findParts(UploadId id, int afterPartNumber, int limit);
 
     void delete(UploadId id);
+
+    /** initiatedBefore 이전에 시작한 업로드를 오래된 순으로 limit 개까지. */
+    List<UploadId> findInitiatedBefore(Instant initiatedBefore, int limit);
 }

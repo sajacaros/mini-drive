@@ -13,6 +13,8 @@ import minidrive.objstore.application.port.in.BodyStream;
 import minidrive.objstore.application.port.in.GarbageCollectionUseCase;
 import minidrive.objstore.application.port.in.MultipartUseCase;
 import minidrive.objstore.application.port.in.ObjectUseCase;
+import minidrive.objstore.application.port.in.UploadExpiryUseCase;
+import minidrive.objstore.domain.error.ObjstoreException;
 import minidrive.objstore.application.port.out.BlobStore;
 import minidrive.objstore.domain.multipart.PartNumber;
 import minidrive.objstore.domain.multipart.UploadId;
@@ -37,6 +39,7 @@ import org.springframework.context.annotation.Primary;
         "objstore.bootstrap-bucket=gc-bucket",
         "objstore.gc.enabled=false",
         "objstore.gc.grace=0s",
+        "objstore.multipart.expire-after=0s",
 })
 @Import({TestcontainersConfiguration.class, GarbageCollectionIntegrationTest.BlobStoreConfig.class})
 class GarbageCollectionIntegrationTest {
@@ -56,6 +59,8 @@ class GarbageCollectionIntegrationTest {
     MultipartUseCase multipart;
     @Autowired
     GarbageCollectionUseCase gc;
+    @Autowired
+    UploadExpiryUseCase uploadExpiry;
     @Autowired
     InMemoryBlobStore blobs;
     @Autowired
@@ -119,6 +124,23 @@ class GarbageCollectionIntegrationTest {
         multipart.abort(at("mp"), upload);
         collectTwice();
         assertThat(blobs.contains(part)).as("중단 후").isFalse();
+    }
+
+    @Test
+    void 만료된_멀티파트는_중단되고_파트는_다음_수집에서_회수된다() throws Exception {
+        UploadId upload = multipart.initiate(at("expire/mp"), new ObjectMetadata(null, null)).id();
+        BlobId part = multipart.uploadPart(at("expire/mp"), upload, new PartNumber(1), body(10))
+                .segments().items().getFirst().blobId();
+        BlobId kept = put("expire/finished");
+
+        Thread.sleep(5);
+        assertThat(uploadExpiry.abortExpiredUploads()).isGreaterThanOrEqualTo(1);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> multipart.listParts(at("expire/mp"), upload, 0, 10))
+                .isInstanceOf(ObjstoreException.class);
+
+        collectTwice();
+        assertThat(blobs.contains(part)).as("만료된 업로드의 파트").isFalse();
+        assertThat(blobs.contains(kept)).as("완료된 객체").isTrue();
     }
 
     @Test
