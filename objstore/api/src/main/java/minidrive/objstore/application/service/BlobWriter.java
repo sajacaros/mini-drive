@@ -1,0 +1,110 @@
+package minidrive.objstore.application.service;
+
+import java.io.FilterInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.security.DigestInputStream;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.Base64;
+import java.util.HexFormat;
+import minidrive.objstore.application.port.in.BodyStream;
+import minidrive.objstore.application.port.out.BlobStore;
+import minidrive.objstore.domain.error.ErrorType;
+import minidrive.objstore.domain.error.ObjstoreException;
+import minidrive.objstore.domain.object.BlobId;
+import minidrive.objstore.domain.object.ETag;
+import minidrive.objstore.domain.object.Segment;
+import org.springframework.stereotype.Component;
+
+/**
+ * 클라이언트 본문을 데이터 노드로 흘려보내며 MD5(ETag)·SHA256(서명 검증)을 계산한다.
+ * 기대값과 다르면 방금 쓴 blob 을 지우고 거절한다 — 메타데이터를 쓰기 전이므로 아무도 그 blob 을 모른다.
+ */
+@Component
+class BlobWriter {
+
+    /** blob 하나의 상한. S3 의 PutObject·UploadPart 상한과 같다. */
+    static final long MAX_BLOB_SIZE = 5L * 1024 * 1024 * 1024;
+
+    private final BlobStore blobStore;
+
+    BlobWriter(BlobStore blobStore) {
+        this.blobStore = blobStore;
+    }
+
+    record WrittenBlob(Segment segment, ETag etag) {
+    }
+
+    WrittenBlob write(BodyStream body) {
+        if (body.length() > MAX_BLOB_SIZE) {
+            throw new ObjstoreException(ErrorType.ENTITY_TOO_LARGE, "한 번에 올릴 수 있는 크기(5 GiB)를 넘는다");
+        }
+        MessageDigest md5 = ETag.newMd5();
+        MessageDigest sha256 = newSha256();
+        CountingInputStream counted = new CountingInputStream(
+                new DigestInputStream(new DigestInputStream(body.content(), md5), sha256));
+
+        BlobId blobId;
+        try {
+            blobId = blobStore.put(counted, body.length());
+        } catch (ObjstoreException e) {
+            if (counted.count() < body.length()) {
+                throw new ObjstoreException(ErrorType.INCOMPLETE_BODY,
+                        "본문이 Content-Length(%d)보다 짧다".formatted(body.length()), e);
+            }
+            throw e;
+        }
+
+        byte[] md5Digest = md5.digest();
+        String sha256Hex = HexFormat.of().formatHex(sha256.digest());
+        if (body.expectedMd5Base64().filter(expected -> !expected.equals(Base64.getEncoder().encodeToString(md5Digest))).isPresent()) {
+            blobStore.delete(blobId);
+            throw new ObjstoreException(ErrorType.CONTENT_MD5_MISMATCH, "Content-MD5 가 본문과 다르다");
+        }
+        if (body.expectedSha256Hex().filter(expected -> !expected.equalsIgnoreCase(sha256Hex)).isPresent()) {
+            blobStore.delete(blobId);
+            throw new ObjstoreException(ErrorType.CONTENT_SHA256_MISMATCH, "x-amz-content-sha256 이 본문과 다르다");
+        }
+        return new WrittenBlob(Segment.wholeBlob(blobId, body.length()), ETag.fromMd5(md5Digest));
+    }
+
+    private static MessageDigest newSha256() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("JDK 에 SHA-256 이 없다", e);
+        }
+    }
+
+    /** 실제로 읽힌 바이트 수를 센다 — 본문이 짧아 실패했는지 가려내려고. */
+    private static final class CountingInputStream extends FilterInputStream {
+        private long count;
+
+        CountingInputStream(InputStream in) {
+            super(in);
+        }
+
+        long count() {
+            return count;
+        }
+
+        @Override
+        public int read() throws IOException {
+            int b = super.read();
+            if (b >= 0) {
+                count++;
+            }
+            return b;
+        }
+
+        @Override
+        public int read(byte[] buffer, int offset, int length) throws IOException {
+            int n = super.read(buffer, offset, length);
+            if (n > 0) {
+                count += n;
+            }
+            return n;
+        }
+    }
+}

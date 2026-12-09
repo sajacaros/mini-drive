@@ -1,0 +1,40 @@
+# objstore API 서비스. 운영 값은 모두 환경 변수로 받는다(compose: docker-compose.objstore.yml).
+server:
+  port: 9000
+  tomcat:
+    # 대용량 업로드 중 오류를 내도 남은 본문을 끝까지 받아 버리지 않는다.
+    max-swallow-size: 2MB
+
+spring:
+  application:
+    name: objstore-api
+  threads:
+    virtual:
+      enabled: true
+  main:
+    banner-mode: off
+  datasource:
+    url: jdbc:postgresql://${OBJSTORE_DB_HOST:localhost}:${OBJSTORE_DB_PORT:5432}/${OBJSTORE_DB:objstore}
+    username: ${OBJSTORE_DB_USER:postgres}
+    password: ${OBJSTORE_DB_PASSWORD:password}
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+  mvc:
+    # PUT 본문이 application/x-www-form-urlencoded 여도 객체 데이터다 — 폼으로 해석하지 않는다.
+    formcontent:
+      filter:
+        enabled: false
+  servlet:
+    multipart:
+      enabled: false
+
+objstore:
+  bootstrap-bucket: ${S3_BUCKET:}
+  credentials:
+    access-key: ${S3_ACCESS_KEY:}
+    secret-key: ${S3_SECRET_KEY:}
+  datanode:
+    url: ${OBJSTORE_DATANODE_URL:http://localhost:8080}
+    token: ${OBJSTORE_DATANODE_TOKEN:}
