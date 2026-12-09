@@ -106,8 +106,8 @@ func TestErasureReadSurvivesTwoLostShardsButNotThree(t *testing.T) {
 	}
 
 	nodes[1].srv.Close() // 셋째
-	if got, status := ecGet(t, nodes[5], nodes, pr.BlobID, ""); status == 200 && bytes.Equal(got, data) {
-		t.Fatal("조각 셋을 잃었는데 읽혔다")
+	if _, status := ecGet(t, nodes[5], nodes, pr.BlobID, ""); status != http.StatusServiceUnavailable {
+		t.Fatalf("조각 셋을 잃으면 본문을 보내기 전에 503 이어야 한다(받은 %d)", status)
 	}
 }
 
@@ -145,5 +145,41 @@ func TestErasureEmptyBlob(t *testing.T) {
 	}
 	if got, status := ecGet(t, nodes[2], nodes, pr.BlobID, ""); status != 200 || len(got) != 0 {
 		t.Fatalf("%d %d", status, len(got))
+	}
+}
+
+// 닿지 않는다고 알려진 조각은 바로 읽으려 하지 않는다 — 멈춘 노드의 이름 풀이를 기다리지 않게.
+func TestErasureReadSkipsKnownUnavailableShards(t *testing.T) {
+	nodes := startNodes(t, 6)
+	data := payload(2<<20 + 5)
+	res := do(t, "PUT", nodes[0].srv.URL+"/blobs?group=9", data, map[string]string{ShardsHeader: shardsHeader(nodes)})
+	var pr putResponse
+	json.NewDecoder(res.Body).Decode(&pr)
+
+	calls := map[int]int{}
+	for i := range nodes {
+		i := i
+		inner := nodes[i].srv.Config.Handler
+		nodes[i].srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("X-Objstore-Raw") != "" {
+				calls[i]++
+			}
+			inner.ServeHTTP(w, r)
+		})
+	}
+	req, _ := http.NewRequest("GET", nodes[5].srv.URL+"/blobs/"+pr.BlobID, nil)
+	req.Header.Set(TokenHeader, "secret")
+	req.Header.Set(ShardsHeader, shardsHeader(nodes))
+	req.Header.Set("X-Objstore-Shards-Unavailable", "1")
+	got, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(got.Body)
+	if got.StatusCode != 200 || !bytes.Equal(body, data) {
+		t.Fatalf("%d", got.StatusCode)
+	}
+	if calls[1] != 0 {
+		t.Fatalf("닿지 않는다고 알린 조각 1 을 %d 번 불렀다", calls[1])
 	}
 }

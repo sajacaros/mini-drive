@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/sajacaros/mini-drive/objstore/datanode/internal/ecio"
 	"github.com/sajacaros/mini-drive/objstore/datanode/internal/erasure"
@@ -33,8 +32,7 @@ func newErasureIO() *erasureIO {
 	if err != nil {
 		panic(err)
 	}
-	return &erasureIO{codec: codec, client: &http.Client{Transport: &http.Transport{
-		ResponseHeaderTimeout: 5 * time.Minute, MaxIdleConnsPerHost: 16}}}
+	return &erasureIO{codec: codec, client: &http.Client{Transport: ecio.NewClusterTransport()}}
 }
 
 // putErasure 는 주 노드(조각 0)로서 blob 을 받아 4+2 로 인코딩해 6구성원에 흩는다.
@@ -191,6 +189,33 @@ func (s *Server) getErasure(w http.ResponseWriter, r *http.Request, b *store.Blo
 		writeError(w, http.StatusRequestedRangeNotSatisfiable, err.Error())
 		return
 	}
+
+	// 필요한 조각을 헤더를 보내기 전에 모두 연다. 복원조차 안 되면(조각 셋 이상 손실) 여기서 503 으로 깔끔히 답해
+	// API 가 다른 구성원으로 넘어가게 한다 — 200 을 보낸 뒤 끊으면 받는 쪽이 남은 바이트를 기다리며 멈춘다(E2E 에서 확인).
+	var readers []io.ReadCloser
+	hints := ecio.ParseHints(r.Header.Get(ecio.UnavailableHeader))
+	if r.Method != http.MethodHead {
+		fetch := ecio.RemoteFetcher(s.ec.client, s.token, id.String(), urls, self, s.localShard(id))
+		for i := 0; i < codec.DataShards(); i++ {
+			lo := int64(i) * shardSize
+			hi := min(lo+shardSize, length)
+			a, z := max(start, lo), min(end, hi)
+			if a >= z {
+				continue
+			}
+			rc, err := ecio.ReadShard(r.Context(), codec, fetch, hints, i, a-lo, z-lo)
+			if err != nil {
+				for _, opened := range readers {
+					opened.Close()
+				}
+				s.log.Error("소거 코드 읽기 실패", "blob", id.String(), "shard", i, "err", err)
+				writeError(w, http.StatusServiceUnavailable, "조각을 모을 수 없다: "+err.Error())
+				return
+			}
+			readers = append(readers, rc)
+		}
+	}
+
 	h.Set("Content-Length", strconv.FormatInt(end-start, 10))
 	status := http.StatusOK
 	if partial {
@@ -198,27 +223,15 @@ func (s *Server) getErasure(w http.ResponseWriter, r *http.Request, b *store.Blo
 		status = http.StatusPartialContent
 	}
 	w.WriteHeader(status)
-	if r.Method == http.MethodHead {
-		return
-	}
-
-	fetch := ecio.RemoteFetcher(s.ec.client, s.token, id.String(), urls, self, s.localShard(id))
-	for i := 0; i < codec.DataShards(); i++ {
-		lo := int64(i) * shardSize
-		hi := min(lo+shardSize, length)
-		a, z := max(start, lo), min(end, hi)
-		if a >= z {
-			continue
+	defer func() {
+		for _, rc := range readers {
+			rc.Close()
 		}
-		rc, err := ecio.ReadShard(r.Context(), codec, fetch, i, a-lo, z-lo)
-		if err != nil {
-			s.log.Error("소거 코드 읽기 실패", "blob", id.String(), "shard", i, "err", err)
+	}()
+	for _, rc := range readers {
+		if _, err := io.Copy(w, rc); err != nil {
+			s.log.Error("소거 코드 읽기 중 끊김", "blob", id.String(), "err", err)
 			panic(http.ErrAbortHandler) // 헤더가 나갔다 — 연결을 끊어 잘린 응답임을 알린다
-		}
-		_, err = io.Copy(w, rc)
-		rc.Close()
-		if err != nil {
-			panic(http.ErrAbortHandler)
 		}
 	}
 }

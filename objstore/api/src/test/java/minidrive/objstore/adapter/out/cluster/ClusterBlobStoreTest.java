@@ -58,7 +58,7 @@ class ClusterBlobStoreTest {
 
     private final List<String> suspected = new ArrayList<>();
     private final List<Long> assignedSizes = new ArrayList<>();
-    private final List<Optional<List<String>>> shardHeaders = new ArrayList<>();
+    private final List<Optional<ClusterMap.ShardRoute>> shardHeaders = new ArrayList<>();
     private boolean replicaFails;
 
     private final Set<String> downNodes = new HashSet<>();
@@ -78,7 +78,7 @@ class ClusterBlobStoreTest {
 
     private final DataNodeClient nodes = new DataNodeClient(null) {
         @Override
-        InputStream open(String node, Segment segment, Optional<List<String>> shards) {
+        InputStream open(String node, Segment segment, Optional<ClusterMap.ShardRoute> shards) {
             readFrom.add(node);
             shardHeaders.add(shards);
             if (downNodes.contains(node)) {
@@ -168,7 +168,9 @@ class ClusterBlobStoreTest {
                 new ClusterMapCache(ecPlacement, Duration.ofSeconds(5), Clock.systemUTC()), nodes);
         ecStore.open(segmentIn(7)).close();
         assertThat(readFrom).containsExactly("http://p");
-        assertThat(shardHeaders.getLast()).contains(List.of("http://p", "http://q", "http://r", "http://s", "http://t", "http://u"));
+        ClusterMap.ShardRoute route = shardHeaders.getLast().orElseThrow();
+        assertThat(route.urls()).containsExactly("http://p", "http://q", "http://r", "http://s", "http://t", "http://u");
+        assertThat(route.unavailable()).as("채우는 중(r)·다운(s)").containsExactly(2, 3);
         // 복제 그룹 읽기에는 조각 목록이 없다
         store.open(segmentIn(1)).close();
         assertThat(shardHeaders.getLast()).isEmpty();

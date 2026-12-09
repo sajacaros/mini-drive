@@ -21,30 +21,61 @@ const RawHeader = "X-Objstore-Raw"
 // Fetcher 는 조각 shard 의 [start, end) 를 여는 함수다(로컬이거나 원격). 닿지 못하면 오류.
 type Fetcher func(ctx context.Context, shard int, start, end int64) (io.ReadCloser, error)
 
+// UnavailableHeader 는 이미 닿지 않는다고 알려진 조각 번호(쉼표 구분)다 — 다운·의심·채우는 중인 구성원.
+// API 가 클러스터 맵을 보고 싣는다. 그 조각은 바로 읽으려 하지 않고, 복원할 때도 다른 조각을 다 써 본 뒤에야 시도한다.
+const UnavailableHeader = "X-Objstore-Shards-Unavailable"
+
+// Hints 는 조각별로 닿지 않는다고 알려진지다.
+type Hints map[int]bool
+
+// ParseHints 는 UnavailableHeader 값을 읽는다. 잘못된 값은 무시한다(힌트일 뿐이다).
+func ParseHints(header string) Hints {
+	h := Hints{}
+	for _, part := range strings.Split(header, ",") {
+		var i int
+		if _, err := fmt.Sscan(strings.TrimSpace(part), &i); err == nil {
+			h[i] = true
+		}
+	}
+	return h
+}
+
 // window 는 복원할 때 한 번에 다루는 조각 구간 크기다.
 const window = 1 << 20
 
-// ReadShard 는 조각 i 의 [start, end) 를 준다. 주인에게서 바로 읽고, 실패하면 복원한다.
-func ReadShard(ctx context.Context, codec *erasure.Codec, fetch Fetcher, i int, start, end int64) (io.ReadCloser, error) {
+// ReadShard 는 조각 i 의 [start, end) 를 준다. 주인에게서 바로 읽고(닿지 않는다고 알려졌으면 건너뛴다),
+// 실패하면 복원한다.
+func ReadShard(ctx context.Context, codec *erasure.Codec, fetch Fetcher, hints Hints, i int, start, end int64) (io.ReadCloser, error) {
 	if end <= start {
 		return io.NopCloser(strings.NewReader("")), nil
 	}
-	if direct, err := fetch(ctx, i, start, end); err == nil {
-		return direct, nil
+	if !hints[i] {
+		if direct, err := fetch(ctx, i, start, end); err == nil {
+			return direct, nil
+		}
 	}
-	return Reconstruct(ctx, codec, fetch, i, start, end)
+	return Reconstruct(ctx, codec, fetch, hints, i, start, end)
 }
 
 // Reconstruct 는 조각 i 를 빼고 나머지 중 k 개의 같은 구간을 읽어 조각 i 의 [start, end) 를 복원한다.
 // 구간을 window 씩 끊어 복원하므로 큰 조각도 메모리를 조금만 쓴다.
-func Reconstruct(ctx context.Context, codec *erasure.Codec, fetch Fetcher, i int, start, end int64) (io.ReadCloser, error) {
+func Reconstruct(ctx context.Context, codec *erasure.Codec, fetch Fetcher, hints Hints, i int, start, end int64) (io.ReadCloser, error) {
 	n, k := codec.TotalShards(), codec.DataShards()
 	sources := make([]io.ReadCloser, n)
 	opened := 0
 	var errs []error
-	for j := 0; j < n && opened < k; j++ {
-		if j == i {
-			continue
+	// 닿는다고 알려진 조각부터, 모자랄 때만 닿지 않는다고 알려진 조각을 시도한다
+	var order []int
+	for _, wantHinted := range []bool{false, true} {
+		for j := 0; j < n; j++ {
+			if j != i && hints[j] == wantHinted {
+				order = append(order, j)
+			}
+		}
+	}
+	for _, j := range order {
+		if opened == k {
+			break
 		}
 		rc, err := fetch(ctx, j, start, end)
 		if err != nil {

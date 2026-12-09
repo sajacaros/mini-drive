@@ -58,7 +58,7 @@ class ClusterBlobStore implements BlobStore {
         NodeUnavailableException last = null;
         for (MemberView member : group.readable()) {
             try {
-                return nodes.open(member.url(), segment, group.shardUrls());
+                return nodes.open(member.url(), segment, group.shardRoute());
             } catch (NodeUnavailableException e) {
                 log.warn("구성원 {} 에서 읽지 못해 다음 구성원으로 넘어간다: {}", member.nodeId(), e.getMessage());
                 last = e;

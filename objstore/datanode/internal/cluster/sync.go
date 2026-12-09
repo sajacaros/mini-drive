@@ -56,7 +56,7 @@ const syncPage = 500
 
 func NewSyncer(st *store.Store, token string, log *slog.Logger) *Syncer {
 	return &Syncer{store: st, token: token, log: log, jobs: map[uint32]*syncJob{},
-		client: &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: time.Minute}}}
+		client: &http.Client{Transport: ecio.NewClusterTransport()}}
 }
 
 // Apply 는 하트비트 응답을 반영한다. 지시가 같으면 이어 가고, 출처가 바뀌었거나 실패했으면 다시 시작한다.
@@ -204,7 +204,7 @@ func (s *Syncer) rebuildShard(ctx context.Context, in SyncInstruction, id store.
 	}
 	shardSize := erasure.ShardSize(*b.LogicalSize, codec.DataShards())
 	fetch := countingFetcher(ecio.RemoteFetcher(s.client, s.token, id.String(), in.Members, -1, nil), &st.fetched)
-	rc, err := ecio.Reconstruct(ctx, codec, fetch, in.Shard, 0, shardSize)
+	rc, err := ecio.Reconstruct(ctx, codec, fetch, nil, in.Shard, 0, shardSize)
 	if err != nil {
 		return fmt.Errorf("blob %s 조각 %d 재구성: %w", id, in.Shard, err)
 	}
