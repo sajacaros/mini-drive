@@ -38,17 +38,21 @@ final class ObjectDownload {
     }
 
     void send(boolean withBody) throws IOException {
-        writeObjectHeaders();
         String ifMatch = request.getHeader(HttpHeaders.IF_MATCH);
         if (ifMatch != null && !matches(ifMatch)) {
             throw new S3Exception(S3ErrorCode.PRECONDITION_FAILED, "If-Match 조건이 맞지 않는다");
         }
         String ifNoneMatch = request.getHeader(HttpHeaders.IF_NONE_MATCH);
         if (ifNoneMatch != null && matches(ifNoneMatch)) {
+            writeObjectHeaders();
             response.setStatus(HttpStatus.NOT_MODIFIED.value());
             return;
         }
         ResolvedRange range = requestedRange();
+        // 본문을 헤더보다 먼저 연다. 저장소가 실패하면 아직 아무 헤더도 쓰지 않았으니 깔끔한 오류(503)로 답할 수 있다.
+        // 200 을 보낸 뒤 실패하면 클라이언트는 잘린 응답만 받는다(E2E 에서 확인).
+        InputStream content = withBody ? objects.openContent(object, range) : null;
+        writeObjectHeaders();
         response.setContentLengthLong(range.length());
         if (range.isWhole()) {
             response.setStatus(HttpStatus.OK.value());
@@ -57,8 +61,8 @@ final class ObjectDownload {
             response.setHeader(HttpHeaders.CONTENT_RANGE,
                     "bytes %d-%d/%d".formatted(range.start(), range.endExclusive() - 1, range.totalSize()));
         }
-        if (withBody) {
-            try (InputStream content = objects.openContent(object, range); OutputStream out = response.getOutputStream()) {
+        if (content != null) {
+            try (content; OutputStream out = response.getOutputStream()) {
                 content.transferTo(out);
             }
         }

@@ -19,7 +19,8 @@ import org.slf4j.LoggerFactory;
 
 /**
  * 교재의 "데이터 라우팅 서비스"(spec/objstore-design.md 10.3절). 배치 서비스가 정한 그룹의 주 노드에 쓰고,
- * 읽기는 그룹의 동기화된 구성원 중 하나에서 하되 실패하면 다음 구성원으로 넘어간다.
+ * 읽기는 그룹의 동기화된 구성원 중 하나에서 하되 실패하면 다음 구성원으로 넘어간다. 소거 코드 그룹이면 구성원
+ * 목록(조각 순서)을 함께 보내 받은 노드가 조각을 모으게 한다 — 인코딩·복원은 데이터 노드가 한다(10.9절).
  *
  * <p>쓰기는 다시 시도하지 않는다 — 클라이언트 본문이 스트림이라 되감을 수 없다. 실패는 503 으로 돌려주고
  * S3 클라이언트의 재시도에 맡긴다(boto3 기본 3회). 다음 시도는 배치 서비스가 다른 그룹을 줄 수 있다.
@@ -41,8 +42,7 @@ class ClusterBlobStore implements BlobStore {
     @Override
     public BlobId put(InputStream content, long length) {
         try {
-            PlacementClient.Assignment target = placement.assign();
-            return nodes.putPrimary(target.primary(), target.group(), target.replicas(), content, length);
+            return nodes.putPrimary(placement.assign(length), content, length);
         } catch (NodeUnavailableException e) {
             if (!e.failedNodes().isEmpty()) {
                 placement.suspect(e.failedNodes()); // 다음 쓰기부터 그 노드가 든 그룹을 피한다
@@ -58,10 +58,15 @@ class ClusterBlobStore implements BlobStore {
         NodeUnavailableException last = null;
         for (MemberView member : group.readable()) {
             try {
-                return nodes.open(member.url(), segment);
+                return nodes.open(member.url(), segment, group.shardRoute());
             } catch (NodeUnavailableException e) {
-                log.warn("구성원 {} 에서 읽지 못해 다음 구성원으로 넘어간다: {}", member.nodeId(), e.getMessage());
                 last = e;
+                if (group.erasure() && e.status() == 503) {
+                    // 닿는 코디네이터가 조각을 모을 수 없다고 답했다 — 다른 구성원도 같은 조각들을 보므로 더 물어봐야 소용없다
+                    log.warn("소거 코드 그룹 {} 의 조각을 모을 수 없다: {}", group.id(), e.getMessage());
+                    break;
+                }
+                log.warn("구성원 {} 에서 읽지 못해 다음 구성원으로 넘어간다: {}", member.nodeId(), e.getMessage());
             }
         }
         map.refresh();

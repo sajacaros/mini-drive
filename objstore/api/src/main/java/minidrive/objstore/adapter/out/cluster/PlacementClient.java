@@ -15,7 +15,12 @@ class PlacementClient {
         this.client = client;
     }
 
-    record Assignment(int group, String primary, List<String> replicas) {
+    /** 쓰기 대상. 복제 그룹이면 replicas 에 복제, 소거 코드 그룹이면 members(조각 순서)에 조각을 흩는다. */
+    record Assignment(int group, String scheme, String primary, List<String> replicas, List<String> members) {
+
+        boolean erasure() {
+            return "ec".equals(scheme);
+        }
     }
 
     ClusterMap fetchMap() {
@@ -36,10 +41,10 @@ class PlacementClient {
         }
     }
 
-    /** 쓸 수 있는 그룹이 없으면(503) NodeUnavailableException. */
-    Assignment assign() {
+    /** size 바이트 blob 을 쓸 그룹. 크기로 복제·소거 코드를 고른다. 쓸 수 있는 그룹이 없으면(503) NodeUnavailableException. */
+    Assignment assign(long size) {
         try {
-            return client.post().uri("/assign")
+            return client.post().uri("/assign?size={size}", size)
                     .retrieve()
                     .onStatus(status -> status.value() == HttpStatus.SERVICE_UNAVAILABLE.value(), (request, response) -> {
                         throw new NodeUnavailableException("쓸 수 있는 복제 그룹이 없다", null);

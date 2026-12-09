@@ -15,6 +15,7 @@ public record ClusterProperties(URI placementUrl, String token, Duration mapRefr
 
     public ClusterProperties {
         mapRefresh = mapRefresh == null ? Duration.ofSeconds(5) : mapRefresh;
-        connectTimeout = connectTimeout == null ? Duration.ofSeconds(5) : connectTimeout;
+        // 멈춘 노드의 이름 풀이가 바깥 DNS 로 넘어가 수 초씩 걸린다 — 연결 제한을 짧게(데이터 노드와 같은 2초)
+        connectTimeout = connectTimeout == null ? Duration.ofSeconds(2) : connectTimeout;
     }
 }

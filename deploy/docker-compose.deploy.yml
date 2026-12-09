@@ -218,7 +218,8 @@ services:
     networks:
       - minidrive
 
-  # ── 데이터 노드 4개(zone a~d)와 배치 서비스 (spec/objstore-design.md 10절) ──
+  # ── 데이터 노드 6개(zone a~f)와 배치 서비스 (spec/objstore-design.md 10절) ──
+  # 6개인 건 소거 코드 4+2 그룹(조각 6개를 서로 다른 노드에)을 만들려는 것이다.
   # 3중 복제 그룹을 서로 다른 zone 의 노드로 만든다. 노드가 4개라 그룹마다 한 노드가 빠지므로, 노드 하나가
   # 죽어도 그 노드가 없는 그룹으로 계속 쓸 수 있다(3개면 모든 그룹이 그 노드를 포함해 쓰기가 멈춘다).
   # 한 호스트의 한 디스크라 실제 장애 도메인 분리는 아니다 — 구조와 동작을 배우는 구성이다.
@@ -233,6 +234,9 @@ services:
       PLACEMENT_GROUPS: ${PLACEMENT_GROUPS:-4}
       # 이만큼 다운인 구성원은 다른 노드로 대체하고 재복제한다(spec 10.4절). 재기동·배포로 잠깐 내려간 노드는 대체하지 않는다
       PLACEMENT_REPLACE_AFTER: ${PLACEMENT_REPLACE_AFTER:-5m}
+      # 소거 코드(4+2, 노드 6개) 그룹 수와, 그 그룹에 쓸 blob 의 최소 크기(spec 10.9절). 작은 blob 은 복제가 낫다
+      PLACEMENT_EC_GROUPS: ${PLACEMENT_EC_GROUPS:-1}
+      PLACEMENT_EC_MIN_SIZE: ${PLACEMENT_EC_MIN_SIZE:-1048576}
     volumes:
       - objstore_placement:/data
     healthcheck:
@@ -340,6 +344,58 @@ services:
       DATANODE_PUBLIC_URL: http://objstore-datanode-4:8080
     volumes:
       - objstore_data_4:/data
+    healthcheck:
+      test: ["CMD", "/datanode", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+    networks:
+      - minidrive
+
+  objstore-datanode-5:
+    build: ../objstore/datanode
+    image: objstore-datanode:latest
+    expose:
+      - "8080"
+    environment:
+      <<: *datanode-env
+      DATANODE_ID: dn5
+      DATANODE_ZONE: e
+      DATANODE_PUBLIC_URL: http://objstore-datanode-5:8080
+    volumes:
+      - objstore_data_5:/data
+    healthcheck:
+      test: ["CMD", "/datanode", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+    networks:
+      - minidrive
+
+  objstore-datanode-6:
+    build: ../objstore/datanode
+    image: objstore-datanode:latest
+    expose:
+      - "8080"
+    environment:
+      <<: *datanode-env
+      DATANODE_ID: dn6
+      DATANODE_ZONE: f
+      DATANODE_PUBLIC_URL: http://objstore-datanode-6:8080
+    volumes:
+      - objstore_data_6:/data
     healthcheck:
       test: ["CMD", "/datanode", "healthcheck"]
       interval: 10s
@@ -462,6 +518,8 @@ volumes:
   objstore_data_2:
   objstore_data_3:
   objstore_data_4:
+  objstore_data_5:
+  objstore_data_6:
   objstore_placement:
   pg_data:
   redis_data:

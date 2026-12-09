@@ -56,6 +56,7 @@ func (o *Options) fill() {
 type BlobInfo struct {
 	ID     BlobID
 	Group  uint32
+	Shard  *Shard // 소거 코드 조각이면 있다
 	Size   int64
 	CRC32C uint32
 }
@@ -140,6 +141,29 @@ var migrations = []string{
 	`ALTER TABLE blobs ADD COLUMN format INTEGER NOT NULL DEFAULT 1`,
 	// 4: 그룹별 목록(쓰레기 수집·복구)
 	`CREATE INDEX IF NOT EXISTS blobs_group ON blobs(group_id, blob_id)`,
+	// 5·6: 소거 코드 조각(spec 10.9절). 조각이면 조각 번호와 원래 blob 크기, 통째 blob 이면 NULL
+	`ALTER TABLE blobs ADD COLUMN shard_index INTEGER`,
+	`ALTER TABLE blobs ADD COLUMN logical_size INTEGER`,
+}
+
+// Shard 는 소거 코드 조각의 정체다: 몇 번째 조각이고 원래 blob 이 몇 바이트인지.
+type Shard struct {
+	Index       int
+	LogicalSize int64
+}
+
+func shardColumns(sh *Shard) (any, any) {
+	if sh == nil {
+		return nil, nil
+	}
+	return sh.Index, sh.LogicalSize
+}
+
+func shardFrom(index, logical sql.NullInt64) *Shard {
+	if !index.Valid {
+		return nil
+	}
+	return &Shard{Index: int(index.Int64), LogicalSize: logical.Int64}
 }
 
 func migrate(db *sql.DB) error {
@@ -318,22 +342,51 @@ func (s *Store) receive(r io.Reader, size int64) (*spool, uint32, error) {
 	return sp, h.Sum32(), nil
 }
 
+// Spooled 는 잠금 밖에서 받아 둔 본문이다. 아무 위치나 읽을 수 있다 — 소거 코드 주 노드가 blob 의 네 구간을
+// 동시에 읽어 패리티를 만들 때 쓴다. 다 쓰면 Close 한다.
+type Spooled struct {
+	sp  *spool
+	CRC uint32
+}
+
+func (s *Spooled) ReadAt(p []byte, off int64) (int, error) {
+	if s.sp.file != nil {
+		return s.sp.file.ReadAt(p, off)
+	}
+	return bytes.NewReader(s.sp.mem).ReadAt(p, off)
+}
+
+func (s *Spooled) Close() { s.sp.close() }
+
+// Spool 은 r 에서 정확히 size 바이트를 받아 둔다(작으면 메모리, 크면 임시 파일).
+func (s *Store) Spool(r io.Reader, size int64) (*Spooled, error) {
+	if size < 0 || size > s.opts.MaxBlob {
+		return nil, ErrTooLarge
+	}
+	sp, crc, err := s.receive(r, size)
+	if err != nil {
+		return nil, err
+	}
+	return &Spooled{sp: sp, CRC: crc}, nil
+}
+
 // Put 은 r 에서 정확히 size 바이트를 읽어 그룹 group 의 새 blob 으로 저장한다(id 는 여기서 만든다).
 // 반환되면 데이터는 fsync 됐고 매핑도 커밋됐다.
 func (s *Store) Put(group uint32, r io.Reader, size int64) (BlobInfo, error) {
-	return s.put(group, NewBlobID(), r, size, nil)
+	return s.put(group, NewBlobID(), r, size, nil, nil)
 }
 
 // PutWithID 는 주 노드가 정한 id 로 사본을 저장한다(복제·복구). expectedCRC 가 있으면 받은 본문과 대조한다.
 // 같은 내용의 사본이 이미 있으면 그대로 성공한다 — 복제 재시도가 안전하다.
-func (s *Store) PutWithID(group uint32, id BlobID, r io.Reader, size int64, expectedCRC *uint32) (BlobInfo, error) {
+// shard 가 있으면 소거 코드 조각으로 저장한다.
+func (s *Store) PutWithID(group uint32, id BlobID, r io.Reader, size int64, expectedCRC *uint32, shard *Shard) (BlobInfo, error) {
 	var length int64
 	var crc uint32
 	err := s.db.QueryRow(`SELECT length, crc32c FROM blobs WHERE blob_id = ? AND deleted_at IS NULL`, id.String()).
 		Scan(&length, &crc)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		return s.put(group, id, r, size, expectedCRC)
+		return s.put(group, id, r, size, expectedCRC, shard)
 	case err != nil:
 		return BlobInfo{}, err
 	}
@@ -352,10 +405,10 @@ func (s *Store) PutWithID(group uint32, id BlobID, r io.Reader, size int64, expe
 	if length != size || *incoming != crc {
 		return BlobInfo{}, fmt.Errorf("%w: %s 가 다른 내용으로 이미 있다", ErrConflict, id)
 	}
-	return BlobInfo{ID: id, Group: group, Size: size, CRC32C: crc}, nil
+	return BlobInfo{ID: id, Group: group, Size: size, CRC32C: crc, Shard: shard}, nil
 }
 
-func (s *Store) put(group uint32, id BlobID, r io.Reader, size int64, expectedCRC *uint32) (BlobInfo, error) {
+func (s *Store) put(group uint32, id BlobID, r io.Reader, size int64, expectedCRC *uint32, shard *Shard) (BlobInfo, error) {
 	if size < 0 || size > s.opts.MaxBlob {
 		return BlobInfo{}, ErrTooLarge
 	}
@@ -393,8 +446,10 @@ func (s *Store) put(group uint32, id BlobID, r io.Reader, size int64, expectedCR
 		return BlobInfo{}, err
 	}
 	// 지워진 같은 id 의 행이 있으면 바꾼다(지워진 뒤 다시 복제되는 경우). 옛 needle 은 쓰레기로 남아 압축이 회수한다.
-	_, err1 := tx.Exec(`INSERT OR REPLACE INTO blobs(blob_id, group_id, format, volume_id, offset, length, crc32c, created_at)
-		VALUES (?,?,?,?,?,?,?,?)`, id.String(), group, formatV2, v.id, off, size, crc, time.Now().UnixMilli())
+	shardIndex, logicalSize := shardColumns(shard)
+	_, err1 := tx.Exec(`INSERT OR REPLACE INTO blobs(blob_id, group_id, format, volume_id, offset, length, crc32c, created_at,
+		shard_index, logical_size) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+		id.String(), group, formatV2, v.id, off, size, crc, time.Now().UnixMilli(), shardIndex, logicalSize)
 	_, err2 := tx.Exec(`UPDATE volumes SET size = ? WHERE volume_id = ?`, off+n, v.id)
 	if err := errors.Join(err1, err2); err != nil {
 		tx.Rollback()
@@ -410,7 +465,7 @@ func (s *Store) put(group uint32, id BlobID, r io.Reader, size int64, expectedCR
 		// 다 찬 볼륨은 바로 봉인해 둔다. 실패해도 다음 Put 이 다시 시도한다.
 		_ = s.rollover()
 	}
-	return BlobInfo{ID: id, Group: group, Size: size, CRC32C: crc}, nil
+	return BlobInfo{ID: id, Group: group, Size: size, CRC32C: crc, Shard: shard}, nil
 }
 
 func (s *Store) appendNeedle(f *os.File, off int64, group uint32, id BlobID, size int64, crc uint32, body io.Reader) error {
@@ -458,6 +513,7 @@ func (s *Store) rollover() error {
 type Blob struct {
 	ID     BlobID
 	Group  uint32
+	Shard  *Shard // 소거 코드 조각이면 있다. Size 는 조각 크기다
 	format int
 	Size   int64
 	CRC32C uint32
@@ -477,10 +533,10 @@ func (s *Store) Get(id BlobID) (*Blob, error) {
 		var off, length int64
 		var crc, group uint32
 		var format int
-		var corruptAt sql.NullInt64
-		err := s.db.QueryRow(`SELECT volume_id, offset, length, crc32c, group_id, format, corrupt_at
+		var corruptAt, shardIndex, logicalSize sql.NullInt64
+		err := s.db.QueryRow(`SELECT volume_id, offset, length, crc32c, group_id, format, corrupt_at, shard_index, logical_size
 			FROM blobs WHERE blob_id = ? AND deleted_at IS NULL`,
-			id.String()).Scan(&vol, &off, &length, &crc, &group, &format, &corruptAt)
+			id.String()).Scan(&vol, &off, &length, &crc, &group, &format, &corruptAt, &shardIndex, &logicalSize)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -497,7 +553,7 @@ func (s *Store) Get(id BlobID) (*Blob, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &Blob{ID: id, Group: group, format: format, Size: length, CRC32C: crc, volume: h,
+		return &Blob{ID: id, Group: group, Shard: shardFrom(shardIndex, logicalSize), format: format, Size: length, CRC32C: crc, volume: h,
 			start: dataOffset(format, off), store: s}, nil
 	}
 	return nil, fmt.Errorf("blob %s: 볼륨이 연달아 은퇴해 읽을 수 없다", id)

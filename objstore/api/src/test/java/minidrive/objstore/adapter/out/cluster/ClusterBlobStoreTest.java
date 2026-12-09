@@ -33,9 +33,9 @@ class ClusterBlobStoreTest {
     }
 
     private final ClusterMap clusterMap = new ClusterMap(List.of(
-            new GroupView(1, false, List.of(member("a", "in_sync", false), member("b", "syncing", true),
+            new GroupView(1, "replica", false, List.of(member("a", "in_sync", false), member("b", "syncing", true),
                     member("c", "in_sync", true))),
-            new GroupView(2, true, List.of(member("c", "in_sync", true), member("d", "in_sync", true),
+            new GroupView(2, "replica", true, List.of(member("c", "in_sync", true), member("d", "in_sync", true),
                     member("e", "in_sync", true)))));
 
     private final PlacementClient placement = new PlacementClient(null) {
@@ -45,8 +45,9 @@ class ClusterBlobStoreTest {
         }
 
         @Override
-        Assignment assign() {
-            return new Assignment(2, "http://c", List.of("http://d", "http://e"));
+        Assignment assign(long size) {
+            assignedSizes.add(size);
+            return new Assignment(2, "replica", "http://c", List.of("http://d", "http://e"), List.of());
         }
 
         @Override
@@ -56,6 +57,8 @@ class ClusterBlobStoreTest {
     };
 
     private final List<String> suspected = new ArrayList<>();
+    private final List<Long> assignedSizes = new ArrayList<>();
+    private final List<Optional<ClusterMap.ShardRoute>> shardHeaders = new ArrayList<>();
     private boolean replicaFails;
 
     private final Set<String> downNodes = new HashSet<>();
@@ -75,8 +78,9 @@ class ClusterBlobStoreTest {
 
     private final DataNodeClient nodes = new DataNodeClient(null) {
         @Override
-        InputStream open(String node, Segment segment) {
+        InputStream open(String node, Segment segment, Optional<ClusterMap.ShardRoute> shards) {
             readFrom.add(node);
+            shardHeaders.add(shards);
             if (downNodes.contains(node)) {
                 throw new NodeUnavailableException(node + " 다운", null);
             }
@@ -103,11 +107,11 @@ class ClusterBlobStoreTest {
         }
 
         @Override
-        BlobId putPrimary(String primary, int group, List<String> replicas, InputStream content, long length) {
+        BlobId putPrimary(PlacementClient.Assignment target, InputStream content, long length) {
             if (replicaFails) {
                 throw new NodeUnavailableException("복제 실패", null, List.of("http://e"));
             }
-            return new BlobId(group, UUID.randomUUID());
+            return new BlobId(target.group(), UUID.randomUUID());
         }
     };
 
@@ -144,8 +148,32 @@ class ClusterBlobStoreTest {
     }
 
     @Test
-    void 쓰기는_배정받은_그룹의_주소를_돌려준다() {
+    void 쓰기는_크기를_알려_배정받은_그룹의_주소를_돌려준다() {
         assertThat(store.put(new ByteArrayInputStream(new byte[3]), 3).group()).isEqualTo(2);
+        assertThat(assignedSizes).containsExactly(3L);
+    }
+
+    @Test
+    void 소거_코드_그룹은_구성원_목록을_조각_순서로_실어_읽는다() throws IOException {
+        ClusterMap ecMap = new ClusterMap(List.of(new GroupView(7, "ec", true, List.of(
+                member("p", "in_sync", true), member("q", "in_sync", true), member("r", "syncing", true),
+                member("s", "in_sync", false), member("t", "in_sync", true), member("u", "in_sync", true)))));
+        PlacementClient ecPlacement = new PlacementClient(null) {
+            @Override
+            ClusterMap fetchMap() {
+                return ecMap;
+            }
+        };
+        ClusterBlobStore ecStore = new ClusterBlobStore(ecPlacement,
+                new ClusterMapCache(ecPlacement, Duration.ofSeconds(5), Clock.systemUTC()), nodes);
+        ecStore.open(segmentIn(7)).close();
+        assertThat(readFrom).containsExactly("http://p");
+        ClusterMap.ShardRoute route = shardHeaders.getLast().orElseThrow();
+        assertThat(route.urls()).containsExactly("http://p", "http://q", "http://r", "http://s", "http://t", "http://u");
+        assertThat(route.unavailable()).as("채우는 중(r)·다운(s)").containsExactly(2, 3);
+        // 복제 그룹 읽기에는 조각 목록이 없다
+        store.open(segmentIn(1)).close();
+        assertThat(shardHeaders.getLast()).isEmpty();
     }
 
     @Test
@@ -184,6 +212,30 @@ class ClusterBlobStoreTest {
         assertThat(group2).extracting(b -> b.id().toString()).containsExactly(
                 "20000000-0000-0000-0000-000000000001", "20000000-0000-0000-0000-000000000002",
                 "20000000-0000-0000-0000-000000000009");
+    }
+
+    @Test
+    void 소거_코드_코디네이터가_조각을_모을_수_없다고_답하면_다른_구성원에_묻지_않는다() {
+        ClusterMap ecMap = new ClusterMap(List.of(new GroupView(7, "ec", true, List.of(
+                member("p", "in_sync", true), member("q", "in_sync", true), member("r", "in_sync", true),
+                member("s", "in_sync", true), member("t", "in_sync", true), member("u", "in_sync", true)))));
+        PlacementClient ecPlacement = new PlacementClient(null) {
+            @Override
+            ClusterMap fetchMap() {
+                return ecMap;
+            }
+        };
+        DataNodeClient cannotGather = new DataNodeClient(null) {
+            @Override
+            InputStream open(String node, Segment segment, Optional<ClusterMap.ShardRoute> shards) {
+                readFrom.add(node);
+                throw new NodeUnavailableException(node + ": 조각을 모을 수 없다", 503);
+            }
+        };
+        ClusterBlobStore ecStore = new ClusterBlobStore(ecPlacement,
+                new ClusterMapCache(ecPlacement, Duration.ofSeconds(5), Clock.systemUTC()), cannotGather);
+        assertThatThrownBy(() -> ecStore.open(segmentIn(7))).isInstanceOf(ObjstoreException.class);
+        assertThat(readFrom).containsExactly("http://p");
     }
 
     @Test

@@ -345,7 +345,11 @@ class S3ApiIntegrationTest {
                 assertThat(in.readAllBytes()).isEqualTo(java.util.Arrays.copyOf(data, 10));
             }
 
-            URL tampered = URI.create(url.toString().replaceAll("X-Amz-Signature=[0-9a-f]", "X-Amz-Signature=0")).toURL();
+            // 서명 첫 글자를 반드시 다른 글자로 바꾼다(늘 '0' 으로 바꾸면 원래 '0' 일 때 16번에 한 번 그대로다)
+            String signed = url.toString();
+            int at = signed.indexOf("X-Amz-Signature=") + "X-Amz-Signature=".length();
+            char flipped = signed.charAt(at) == '0' ? '1' : '0';
+            URL tampered = URI.create(signed.substring(0, at) + flipped + signed.substring(at + 1)).toURL();
             HttpURLConnection bad = (HttpURLConnection) tampered.openConnection();
             int code = bad.getResponseCode();
             assertThat(code).isEqualTo(403);

@@ -9,8 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
+	"github.com/sajacaros/mini-drive/objstore/datanode/internal/ecio"
 	"github.com/sajacaros/mini-drive/objstore/datanode/internal/store"
 )
 
@@ -29,11 +29,8 @@ type Replicator struct {
 func NewReplicator(token string) *Replicator {
 	return &Replicator{
 		// 큰 blob(5 GiB)도 복제하므로 전체 시간 제한은 두지 않고, 연결·응답 헤더만 묶는다.
-		client: &http.Client{Transport: &http.Transport{
-			ResponseHeaderTimeout: 5 * time.Minute,
-			MaxIdleConnsPerHost:   16,
-		}},
-		token: token,
+		client: &http.Client{Transport: ecio.NewClusterTransport()},
+		token:  token,
 	}
 }
 

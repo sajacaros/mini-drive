@@ -8,9 +8,9 @@ import minidrive.objstore.domain.object.Segment;
 import minidrive.objstore.domain.object.Segments;
 
 /**
- * 세그먼트들을 하나의 스트림으로 잇는다. 세그먼트는 읽을 차례가 되어서야 연다 — 데이터 노드 연결을
- * 필요한 만큼만, 한 번에 하나씩 쓴다. (JDK 의 SequenceInputStream 은 close 때 남은 스트림을 모두 열어서
- * 닫으므로 쓰지 않는다.)
+ * 세그먼트들을 하나의 스트림으로 잇는다. 첫 세그먼트는 만들 때 바로 열고(저장소 오류를 응답 헤더를 쓰기 전에
+ * 드러내려고), 나머지는 읽을 차례가 되어서야 연다 — 데이터 노드 연결을 필요한 만큼만, 한 번에 하나씩 쓴다.
+ * (JDK 의 SequenceInputStream 은 close 때 남은 스트림을 모두 열어서 닫으므로 쓰지 않는다.)
  */
 final class SegmentedInputStream extends InputStream {
 
@@ -21,6 +21,9 @@ final class SegmentedInputStream extends InputStream {
     SegmentedInputStream(Segments segments, Function<Segment, InputStream> opener) {
         this.remaining = segments.items().iterator();
         this.opener = opener;
+        if (remaining.hasNext()) {
+            current = opener.apply(remaining.next());
+        }
     }
 
     @Override

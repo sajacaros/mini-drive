@@ -15,7 +15,7 @@ const TokenHeader = "X-Objstore-Token"
 //
 //	POST /heartbeat   데이터 노드 상태 → {"drop_groups":[...], "sync":[{"group","source"}]}
 //	GET  /cluster     클러스터 맵(그룹·구성원·노드)
-//	POST /assign      쓸 그룹 → {"group","primary","replicas"}. 없으면 503
+//	POST /assign      ?size= 의 blob 을 쓸 그룹 → {"group","scheme","primary","replicas","members"}. 없으면 503
 //	POST /suspect     {"urls":[...]} 데이터 경로가 닿지 못한 노드 — 다음 하트비트까지 쓰기 배정에서 뺀다
 //	GET  /health      인증 없음
 func Handler(s *Service, token string, log *slog.Logger) http.Handler {
@@ -81,7 +81,8 @@ func (h *handler) heartbeat(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) assign(w http.ResponseWriter, r *http.Request) {
-	a, err := h.s.Assign()
+	size, _ := strconv.ParseInt(r.URL.Query().Get("size"), 10, 64)
+	a, err := h.s.Assign(size)
 	if errors.Is(err, ErrNoWritableGroup) {
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 		return
@@ -90,7 +91,11 @@ func (h *handler) assign(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, map[string]any{"group": a.Group, "primary": a.Primary, "replicas": a.Replicas})
+	if a.Replicas == nil {
+		a.Replicas = []string{}
+	}
+	writeJSON(w, map[string]any{"group": a.Group, "scheme": a.Scheme, "primary": a.Primary, "replicas": a.Replicas,
+		"members": a.Members})
 }
 
 func (h *handler) suspect(w http.ResponseWriter, r *http.Request) {

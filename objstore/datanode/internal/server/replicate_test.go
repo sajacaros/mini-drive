@@ -129,3 +129,12 @@ func jsonNum(v uint32) string {
 	b, _ := json.Marshal(v)
 	return string(b)
 }
+
+func mustID(t *testing.T, s string) store.BlobID {
+	t.Helper()
+	id, err := store.ParseBlobID(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
