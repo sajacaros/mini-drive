@@ -1,0 +1,82 @@
+# objstore 로 RustFS 를 대신한다 (spec/objstore-design.md 5절).
+#
+#   docker compose -f docker-compose.yml -f docker-compose.objstore.yml up -d --build
+#
+# 이 파일 없이 띄우면 RustFS 그대로다. 서비스 이름·호스트(objectstorage:9000)를 그대로 두므로
+# backend·nginx 는 아무것도 모른다.
+#
+#   objectStorage-init  기존 db 컨테이너에 `objstore` DB 가 없으면 만든다(PG 초기화 스크립트는 빈 볼륨에서만 돈다)
+#   objstore-datanode   데이터 노드(Go). 볼륨 파일 + 노드 로컬 SQLite
+#   objectStorage       API 서비스(Spring Boot). 스키마(Flyway)·기본 버킷은 기동할 때 맞춘다
+
+x-objstore-datanode-token: &datanode-token ${OBJSTORE_DATANODE_TOKEN:-change-me-datanode-token}
+
+services:
+  objectStorage-init:
+    image: pgvector/pgvector:pg16
+    depends_on: !override
+      db:
+        condition: service_healthy
+    environment: !override
+      PGHOST: db
+      PGUSER: ${POSTGRES_USER:-postgres}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-password}
+      PGDATABASE: ${POSTGRES_DB:-minidrive}
+      OBJSTORE_DB: ${OBJSTORE_DB:-objstore}
+    entrypoint: !override
+      - /bin/sh
+      - -ec
+      - |
+        if [ "$$(psql -tAc "SELECT 1 FROM pg_database WHERE datname = '$$OBJSTORE_DB'")" != "1" ]; then
+          psql -c "CREATE DATABASE \"$$OBJSTORE_DB\""
+        fi
+        echo "objstore DB 준비: $$OBJSTORE_DB"
+
+  objstore-datanode:
+    build: ./objstore/datanode
+    image: objstore-datanode:latest
+    expose:
+      - "8080"
+    environment:
+      DATANODE_TOKEN: *datanode-token
+    volumes:
+      - objstore_data:/data
+    healthcheck:
+      test: ["CMD", "/datanode", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    networks:
+      - minidrive
+
+  objectStorage:
+    build: ./objstore/api
+    image: objstore-api:latest
+    environment: !override
+      OBJSTORE_DB_HOST: db
+      OBJSTORE_DB: ${OBJSTORE_DB:-objstore}
+      OBJSTORE_DB_USER: ${POSTGRES_USER:-postgres}
+      OBJSTORE_DB_PASSWORD: ${POSTGRES_PASSWORD:-password}
+      OBJSTORE_DATANODE_URL: http://objstore-datanode:8080
+      OBJSTORE_DATANODE_TOKEN: *datanode-token
+      # backend 와 같은 키 쌍·버킷. 버킷은 기동할 때 없으면 만든다.
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-s3admin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-change-me-in-production}
+      S3_BUCKET: ${S3_BUCKET:-minidrive}
+    volumes: !reset []
+    depends_on:
+      objectStorage-init:
+        condition: service_completed_successfully
+      objstore-datanode:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    mem_limit: 768m
+
+volumes:
+  objstore_data:

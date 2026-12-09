@@ -50,6 +50,28 @@ public final class S3XmlResponses {
         continuationToken.ifPresent(token -> xml.element("ContinuationToken", token));
         page.next().ifPresent(next -> xml.element("NextContinuationToken", next.toToken()));
         startAfter.ifPresent(after -> xml.element("StartAfter", encode.apply(after)));
+        writeEntries(xml, page, encode);
+        return xml.toBytes();
+    }
+
+    /** ListObjects v1. 이어 읽기 위치는 불투명 토큰이 아니라 평문 marker 다. */
+    public static byte[] listObjectsV1(ListingQuery query, ListingPage page, String marker, boolean urlEncoded) {
+        UnaryOperator<String> encode = urlEncoded ? value -> AwsUriEncoder.encode(value, false) : UnaryOperator.identity();
+        XmlDocument xml = XmlDocument.s3("ListBucketResult")
+                .element("Name", query.bucket().value())
+                .element("Prefix", encode.apply(query.prefix()))
+                .element("Marker", encode.apply(marker));
+        page.next().ifPresent(next -> xml.element("NextMarker", encode.apply(next.position())));
+        query.delimiter().ifPresent(d -> xml.element("Delimiter", encode.apply(d)));
+        xml.element("MaxKeys", query.maxKeys()).element("IsTruncated", page.truncated());
+        if (urlEncoded) {
+            xml.element("EncodingType", "url");
+        }
+        writeEntries(xml, page, encode);
+        return xml.toBytes();
+    }
+
+    private static void writeEntries(XmlDocument xml, ListingPage page, UnaryOperator<String> encode) {
         for (ObjectSummary object : page.objects()) {
             xml.start("Contents")
                     .element("Key", encode.apply(object.key().value()))
@@ -62,7 +84,6 @@ public final class S3XmlResponses {
         for (String prefix : page.commonPrefixes()) {
             xml.start("CommonPrefixes").element("Prefix", encode.apply(prefix)).end();
         }
-        return xml.toBytes();
     }
 
     public static byte[] copyObjectResult(StoredObject copied) {

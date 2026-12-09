@@ -83,4 +83,21 @@ class ListingBuilderTest {
         assertThat(seen).containsExactly("a.txt", "docs/", "img/", "z.txt");
         assertThat(pages).isEqualTo(4);
     }
+
+    @Test
+    void v1_marker_로_이어_읽어도_공통_접두어가_다시_나오지_않는다() {
+        List<String> seen = new ArrayList<>();
+        ListingCursor cursor = ListingCursor.START;
+        while (true) {
+            ListingPage page = list("", "/", cursor, 1);
+            seen.addAll(keys(page));
+            seen.addAll(page.commonPrefixes());
+            if (!page.truncated()) {
+                break;
+            }
+            // 클라이언트는 NextMarker(평문)만 들고 온다
+            cursor = ListingCursor.fromMarker(page.next().orElseThrow().position(), "", Optional.of("/"));
+        }
+        assertThat(seen).containsExactly("a.txt", "docs/", "img/", "z.txt");
+    }
 }

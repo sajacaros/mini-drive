@@ -1,6 +1,6 @@
 # objstore — 직접 만드는 S3 호환 객체 저장소 (설계)
 
-> 상태: 설계 초안 (2026-12-09) · 브랜치 `feat/objstore`
+> 상태: **1차 구현 완료** (2026-12-09) · 브랜치 `feat/objstore` · 결과는 8절
 > 근거: 『가상 면접 사례로 배우는 대규모 시스템 설계 기초 2』 9장 "S3 유사 객체 저장소"
 > (정리 노트: `~/workspace/study/sysdesign-2-notes-sajacaros/ch09/대규모2_ch09.html`)
 
@@ -19,7 +19,8 @@
 |---|---|---|---|
 | HeadBucket | `HEAD /{b}` | `/health`, `bucket_exists` | 없으면 404 |
 | CreateBucket | `PUT /{b}` | `ensure_bucket`, 초기화 | 이미 있으면 `BucketAlreadyOwnedByYou` |
-| ListObjectsV2 | `GET /{b}?list-type=2` | `list_keys`, rclone | prefix, continuation-token, max-keys(1000) |
+| ListObjectsV2 | `GET /{b}?list-type=2` | `list_keys` | prefix, delimiter, continuation-token, start-after, encoding-type=url |
+| ListObjects(v1) | `GET /{b}` | rclone(`scripts/backup.sh`) | marker·NextMarker. rclone 의 "Other" 공급자 기본값이라 구현 중에 추가 |
 | PutObject | `PUT /{b}/{k}` | `put`(10 MiB 이하) | Content-Type, `x-amz-meta-*` 저장 |
 | GetObject | `GET /{b}/{k}` | `get`, presigned(nginx) | **Range 필수**(텍스트 앞부분 미리보기, 동영상 탐색) |
 | HeadObject | `HEAD /{b}/{k}` | `stat` | 본문 없는 404 |
@@ -212,3 +213,48 @@ multipart_parts(upload_id, part_number, blob_id, size, etag, created_at,
 | PG 장애 = 저장소 장애 | Mini Drive 자체가 이미 같은 PG 에 의존하므로 새로 늘어나는 장애 지점은 아니다 |
 | 버그로 데이터 손상 | 원본은 OneDrive. RustFS 로 되돌리는 override 제거 한 줄 + DB 키 기준 재업로드 |
 | 볼륨 파일 꼬리 손상(쓰기 도중 강제 종료) | 기동 시 쓰기 볼륨 끝을 검사해 매핑에 없는 꼬리를 잘라 낸다 |
+
+## 8. 1차 구현 결과 (2026-12-09)
+
+### 구조
+
+```
+objstore/
+  datanode/   Go 1.27 — internal/store(needle·볼륨·SQLite 매핑·rebuild), internal/server(HTTP)
+  api/        Spring Boot 4.2 · JDK 25 — 헥사고날
+    domain/        순수 Java: bucket·object(Segments, ETag, ByteRange)·multipart(MultipartAssembly)·listing(ListingBuilder)
+    application/   port/in(유스케이스) · port/out(BucketRepository·ObjectRepository·MultipartRepository·BlobStore) · service
+    adapter/in/s3  SigV4·라우팅·XML·오류 매핑      adapter/in/web  /health
+    adapter/out/persistence  JPA + Flyway          adapter/out/datanode  RestClient(JDK HttpClient)
+  scripts/gateway-smoke.sh   nginx /_s3/ 경로 스모크
+docker-compose.objstore.yml  RustFS 대신 끼우는 override
+```
+
+헥사고날을 고른 이유: 3차(데이터 노드 여러 개·배치·복제)와 4차(메타데이터 샤딩)에서 바뀌는 곳이 정확히
+아웃바운드 어댑터 두 개다. 통합 테스트가 `BlobStore` 포트 뒤에 메모리 구현을 끼워 돌아가는 것으로 경계를 확인했다.
+
+### 완료 조건 결과
+
+| 조건 | 결과 |
+|---|---|
+| 1. 단위 테스트 | datanode `go test -race` 전부 통과. API 46개(도메인 단위 + BlobWriter + AWS SDK v2 로 실제 PG 위 서버를 두드리는 통합 14개) |
+| 2. Mini Drive 통합 테스트 | LLM 을 쓰지 않는 17종 전부 통과(files·flow·versions·resumable·batch·preview·shares·trash·move·permissions·groups·drive_ux·breadcrumb·boards·beemate·setup·admin). chat·wiki_* 는 사내 vLLM 이 필요해 제외 |
+| 3. 동시성 | 업로드 10건(4건은 10 MiB 초과 → 멀티파트) + Range 다운로드 20건 동시 → 10/10, 20/20 바이트 일치 |
+| 4. 게이트웨이 | `gateway-smoke.sh` 11/11 — 다운로드·25 MiB 멀티파트·파트 경계 넘는 Range 206·If-None-Match 304·티켓·공유 링크·버전 다운로드/복원·`/_s3/` 직접 접근 차단 |
+| 5. rclone 이전 | RustFS → objstore `rclone copy` 후 `rclone check --download` 0 differences, objstore → 로컬 되받기 원본과 동일 |
+
+### 설계와 달라진 것
+
+- **체크섬은 CRC32C**(CPU 가속). 설계 초안은 CRC32.
+- **ListObjects v1 추가**(위 1절 표). rclone 이 v2 를 쓰게 설정하는 대신 서버가 받는다 — backup.sh 를 그대로 둔다.
+- **aws-chunked(스트리밍 서명)는 받지 않는다**(501). boto3(Mini Drive 설정)·rclone 은 쓰지 않는다. AWS SDK for Java v2 는
+  평문 HTTP 에서 기본으로 쓰므로 `chunkedEncodingEnabled(false)` 가 필요하다.
+- **objectStorage-init 은 psql 로 `objstore` DB 만 만든다.** 스키마(Flyway)와 기본 버킷은 API 서비스가 기동할 때 맞춘다.
+- **복사 파트의 ETag** 는 내용 MD5 가 아니라 (원본 ETag, 범위)에서 파생한 값이다(바이트를 읽지 않으므로). 완료 요청 대조에만 쓰인다.
+
+### 알려진 한계 (2차 대상)
+
+- **공간 회수 없음.** 덮어쓰기·삭제·완료되지 않은 멀티파트가 남긴 blob 은 그대로 쌓인다. 복사가 blob 을 공유하므로 즉시 지울 수 없고,
+  표시-정리 GC(유예 기간 포함)가 필요하다. 원본이 OneDrive 라 당장 문제는 아니지만 디스크 사용량을 지켜본다.
+- 오래된 미완료 멀티파트 업로드 정리, CRC 스크러버.
+- 버킷 하위 리소스(?acl, ?versioning …)·ListBuckets·DeleteBucket 미지원(501).

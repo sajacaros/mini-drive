@@ -2,6 +2,7 @@ package minidrive.objstore.domain.listing;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import java.util.Optional;
 import minidrive.objstore.domain.error.ErrorType;
 import minidrive.objstore.domain.error.ObjstoreException;
 
@@ -16,6 +17,9 @@ public sealed interface ListingCursor {
     /** 이 값보다 큰 키부터 읽으면 된다. */
     String resumeAfter();
 
+    /** 마지막으로 돌려준 키 또는 공통 접두어(ListObjects v1 의 NextMarker). */
+    String position();
+
     String toToken();
 
     ListingCursor START = new AfterKey("");
@@ -26,6 +30,11 @@ public sealed interface ListingCursor {
     record AfterKey(String key) implements ListingCursor {
         @Override
         public String resumeAfter() {
+            return key;
+        }
+
+        @Override
+        public String position() {
             return key;
         }
 
@@ -42,9 +51,29 @@ public sealed interface ListingCursor {
         }
 
         @Override
+        public String position() {
+            return prefix;
+        }
+
+        @Override
         public String toToken() {
             return encode("p:" + prefix);
         }
+    }
+
+    /**
+     * ListObjects v1 의 marker(평문)에서 커서를 만든다. marker 가 공통 접두어 모양(prefix 뒤 첫 구분자로
+     * 끝남)이면 그 접두어 전체를 건너뛴다 — 그러지 않으면 같은 공통 접두어가 다음 페이지에 또 나온다.
+     */
+    static ListingCursor fromMarker(String marker, String prefix, Optional<String> delimiter) {
+        if (marker == null || marker.isEmpty()) {
+            return START;
+        }
+        boolean commonPrefixShaped = delimiter
+                .filter(d -> marker.startsWith(prefix) && marker.endsWith(d)
+                        && marker.indexOf(d, prefix.length()) == marker.length() - d.length())
+                .isPresent();
+        return commonPrefixShaped ? new AfterPrefix(marker) : new AfterKey(marker);
     }
 
     static ListingCursor fromToken(String token) {

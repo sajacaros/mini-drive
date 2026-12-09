@@ -211,6 +211,26 @@ class S3ApiIntegrationTest {
     }
 
     @Test
+    void 목록_v1_은_marker_로_이어_읽는다() {
+        for (String key : List.of("v1/a", "v1/d/1", "v1/d/2", "v1/z")) {
+            put(key, random(3));
+        }
+        List<String> seen = new ArrayList<>();
+        String marker = null;
+        while (true) {
+            String from = marker;
+            var page = s3.listObjects(b -> b.bucket(BUCKET).prefix("v1/").delimiter("/").maxKeys(1).marker(from));
+            page.contents().forEach(o -> seen.add(o.key()));
+            page.commonPrefixes().forEach(p -> seen.add(p.prefix()));
+            if (!page.isTruncated()) {
+                break;
+            }
+            marker = page.nextMarker();
+        }
+        assertThat(seen).containsExactly("v1/a", "v1/d/", "v1/z");
+    }
+
+    @Test
     void 여러_객체를_한_번에_지운다() {
         put("bulk/1", random(1));
         put("bulk/2", random(1));
