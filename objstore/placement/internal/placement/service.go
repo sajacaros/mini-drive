@@ -33,6 +33,9 @@ type Config struct {
 	NodeTimeout   time.Duration // 하트비트가 이만큼 없으면 다운. 기본 15s(교재의 예)
 	// StartupGrace 동안은 새 그룹을 만들지 않는다 — 기존 노드가 자기 그룹을 먼저 알릴 시간을 준다.
 	StartupGrace time.Duration
+	// ReplaceAfter 넘게 다운인 구성원은 다른 노드로 대체하고 재복제한다. 기본 5m — 배포·재기동처럼 잠깐
+	// 내려간 노드 때문에 그룹 전체를 다시 복제하지 않으려고 다운 판정(NodeTimeout)보다 길게 둔다.
+	ReplaceAfter time.Duration
 	Now          func() time.Time
 	Log          *slog.Logger
 }
@@ -46,6 +49,9 @@ func (c *Config) fill() {
 	}
 	if c.NodeTimeout <= 0 {
 		c.NodeTimeout = 15 * time.Second
+	}
+	if c.ReplaceAfter <= 0 {
+		c.ReplaceAfter = 5 * time.Minute
 	}
 	if c.Now == nil {
 		c.Now = time.Now
@@ -90,6 +96,8 @@ type Service struct {
 	nodes  map[string]*Node
 	groups map[uint32]*Group
 	nextRR int // 쓰기 그룹 배정 순번(round-robin)
+	// formerMembers 는 대체된 옛 구성원이다. 돌아오면 그 그룹을 지우게 한다.
+	formerMembers map[uint32]map[string]bool
 }
 
 func Open(path string, cfg Config) (*Service, error) {
@@ -106,11 +114,14 @@ CREATE TABLE IF NOT EXISTS nodes (
 CREATE TABLE IF NOT EXISTS groups (id INTEGER PRIMARY KEY, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS members (
   group_id INTEGER NOT NULL, position INTEGER NOT NULL, node_id TEXT NOT NULL, state TEXT NOT NULL,
-  PRIMARY KEY (group_id, position));`); err != nil {
+  PRIMARY KEY (group_id, position));
+CREATE TABLE IF NOT EXISTS former_members (group_id INTEGER NOT NULL, node_id TEXT NOT NULL,
+  PRIMARY KEY (group_id, node_id));`); err != nil {
 		db.Close()
 		return nil, err
 	}
-	s := &Service{cfg: cfg, db: db, started: cfg.Now(), nodes: map[string]*Node{}, groups: map[uint32]*Group{}}
+	s := &Service{cfg: cfg, db: db, started: cfg.Now(), nodes: map[string]*Node{}, groups: map[uint32]*Group{},
+		formerMembers: map[uint32]map[string]bool{}}
 	if err := s.load(); err != nil {
 		db.Close()
 		return nil, err
@@ -136,6 +147,23 @@ func (s *Service) load() error {
 		n.LastSeen = time.UnixMilli(lastSeen)
 		n.Groups = decodeGroupCounts(groupsJSON)
 		s.nodes[n.ID] = n
+	}
+	rows.Close()
+	rows, err = s.db.Query(`SELECT group_id, node_id FROM former_members`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var g uint32
+		var node string
+		if err := rows.Scan(&g, &node); err != nil {
+			rows.Close()
+			return err
+		}
+		if s.formerMembers[g] == nil {
+			s.formerMembers[g] = map[string]bool{}
+		}
+		s.formerMembers[g][node] = true
 	}
 	rows.Close()
 	rows, err = s.db.Query(`SELECT g.id, m.node_id, m.state FROM groups g JOIN members m ON m.group_id = g.id
@@ -168,12 +196,13 @@ type HeartbeatReport struct {
 	CapacityBytes uint64
 	FreeBytes     uint64
 	Groups        map[uint32]int
+	SyncedGroups  []uint32 // 재복제를 다 마친 그룹
 }
 
-// Heartbeat 는 노드 상태를 갱신하고 클러스터 맵을 맞춘다. 돌려주는 것은 그 노드가 지워야 할 그룹(3-2).
-func (s *Service) Heartbeat(hb HeartbeatReport) ([]uint32, error) {
+// Heartbeat 는 노드 상태를 갱신하고 클러스터 맵을 맞춘 뒤, 그 노드가 할 일(재복제·옛 그룹 정리)을 돌려준다.
+func (s *Service) Heartbeat(hb HeartbeatReport) (HeartbeatReply, error) {
 	if hb.ID == "" || hb.URL == "" {
-		return nil, errors.New("노드 id·주소가 필요하다")
+		return HeartbeatReply{}, errors.New("노드 id·주소가 필요하다")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -188,9 +217,18 @@ func (s *Service) Heartbeat(hb HeartbeatReport) ([]uint32, error) {
 	n.Groups = hb.Groups
 	if _, err := s.db.Exec(`INSERT OR REPLACE INTO nodes VALUES (?,?,?,?,?,?,?)`, n.ID, n.URL, n.Zone,
 		n.CapacityBytes, n.FreeBytes, n.LastSeen.UnixMilli(), encodeGroupCounts(n.Groups)); err != nil {
-		return nil, err
+		return HeartbeatReply{}, err
 	}
-	return nil, s.reconcileLocked()
+	if err := s.markSynced(n, hb.SyncedGroups); err != nil {
+		return HeartbeatReply{}, err
+	}
+	if err := s.reconcileLocked(); err != nil {
+		return HeartbeatReply{}, err
+	}
+	if err := s.forgetDropped(n); err != nil {
+		return HeartbeatReply{}, err
+	}
+	return s.instructionsFor(n), nil
 }
 
 // Reconcile 은 주기적으로 불러 클러스터 맵을 맞춘다(노드가 다운되거나 새 그룹이 필요할 때).
@@ -206,6 +244,12 @@ func (s *Service) reconcileLocked() error {
 	}
 	if s.cfg.Now().Sub(s.started) < s.cfg.StartupGrace {
 		return nil
+	}
+	if err := s.replaceLostMembers(); err != nil {
+		return err
+	}
+	if err := s.fillUnderReplicated(); err != nil {
+		return err
 	}
 	for len(s.groups) < s.cfg.DesiredGroups {
 		members := s.pickNodes(nil, s.cfg.Replicas)

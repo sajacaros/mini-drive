@@ -1,0 +1,203 @@
+package placement
+
+import (
+	"time"
+)
+
+// 장애 복구(spec/objstore-design.md 10.4절, 교재 9장 "장애 처리").
+//
+//  1. 대체: ReplaceAfter 넘게 다운인 구성원을 그룹에 없는 건강한 노드로 바꾼다. 새 구성원은 Syncing 이다.
+//  2. 재복제: Syncing 구성원에게 하트비트 응답으로 "이 그룹을 이 출처에서 채워라"를 보낸다. 다 채웠다고 알리면 InSync.
+//  3. 정리: 대체된 뒤 돌아온 노드에게 그 그룹을 지우라고 알린다. 단, 그룹이 다시 온전해진(전원 InSync) 뒤에만 —
+//     그 전에는 돌아온 노드의 사본도 마지막 보루일 수 있다.
+
+// SyncInstruction 은 Syncing 구성원이 할 일이다: group 의 blob 을 source(동기화된 구성원)에서 끌어와 채운다.
+type SyncInstruction struct {
+	Group  uint32 `json:"group"`
+	Source string `json:"source"`
+}
+
+// HeartbeatReply 는 하트비트에 대한 지시다.
+type HeartbeatReply struct {
+	DropGroups []uint32          `json:"drop_groups"`
+	Sync       []SyncInstruction `json:"sync"`
+}
+
+// markSynced 는 노드가 다 채웠다고 알린 그룹에서 그 노드를 InSync 로 올린다.
+func (s *Service) markSynced(n *Node, synced []uint32) error {
+	for _, id := range synced {
+		g := s.groups[id]
+		if g == nil {
+			continue
+		}
+		for i, m := range g.Members {
+			if m.NodeID == n.ID && m.State == Syncing {
+				if err := s.setMember(g, i, Member{NodeID: n.ID, State: InSync}); err != nil {
+					return err
+				}
+				s.cfg.Log.Info("재복제 완료 — 구성원 동기화됨", "group", id, "node", n.ID)
+			}
+		}
+	}
+	return nil
+}
+
+// replaceLostMembers 는 ReplaceAfter 넘게 다운인 구성원을 대체한다.
+func (s *Service) replaceLostMembers() error {
+	now := s.cfg.Now()
+	for _, g := range s.sortedGroups() {
+		for i, m := range g.Members {
+			n := s.nodes[m.NodeID]
+			if n != nil && now.Sub(n.LastSeen) <= s.cfg.ReplaceAfter {
+				continue
+			}
+			replacement := s.pickNodes(s.otherMembers(g, i), 1)
+			if len(replacement) == 0 {
+				continue // 대신할 노드가 없다. 노드가 붙으면 다시 시도한다
+			}
+			if err := s.recordFormer(g.ID, m.NodeID); err != nil {
+				return err
+			}
+			if err := s.setMember(g, i, Member{NodeID: replacement[0].ID, State: Syncing}); err != nil {
+				return err
+			}
+			s.cfg.Log.Warn("다운 구성원 대체 — 재복제 시작", "group", g.ID, "lost", m.NodeID,
+				"replacement", replacement[0].ID, "down_for", now.Sub(lastSeen(n)).Round(time.Second).String())
+		}
+	}
+	return nil
+}
+
+// fillUnderReplicated 는 구성원이 모자란 그룹(노드가 적을 때 받아들인 그룹)에 Syncing 구성원을 더한다.
+func (s *Service) fillUnderReplicated() error {
+	for _, g := range s.sortedGroups() {
+		for len(g.Members) < s.cfg.Replicas {
+			extra := s.pickNodes(s.otherMembers(g, -1), 1)
+			if len(extra) == 0 {
+				break
+			}
+			if err := s.setMember(g, len(g.Members), Member{NodeID: extra[0].ID, State: Syncing}); err != nil {
+				return err
+			}
+			s.cfg.Log.Info("모자란 구성원 추가 — 재복제 시작", "group", g.ID, "node", extra[0].ID)
+		}
+	}
+	return nil
+}
+
+// instructionsFor 는 노드 n 에게 보낼 지시를 만든다.
+func (s *Service) instructionsFor(n *Node) HeartbeatReply {
+	reply := HeartbeatReply{DropGroups: []uint32{}, Sync: []SyncInstruction{}}
+	for _, g := range s.sortedGroups() {
+		for _, m := range g.Members {
+			if m.NodeID != n.ID || m.State != Syncing {
+				continue
+			}
+			if source := s.syncSource(g); source != "" {
+				reply.Sync = append(reply.Sync, SyncInstruction{Group: g.ID, Source: source})
+			}
+		}
+	}
+	for id, count := range n.Groups {
+		g := s.groups[id]
+		if count == 0 || g == nil || s.isMember(g, n.ID) || !s.formerMembers[id][n.ID] {
+			continue
+		}
+		if s.fullyInSync(g) {
+			reply.DropGroups = append(reply.DropGroups, id)
+		}
+	}
+	return reply
+}
+
+// forgetDropped 는 돌아온 노드가 그룹을 다 지웠으면(보고 blob 수 0) 옛 구성원 기록을 지운다.
+func (s *Service) forgetDropped(n *Node) error {
+	for id, members := range s.formerMembers {
+		if members[n.ID] && n.Groups[id] == 0 {
+			if _, err := s.db.Exec(`DELETE FROM former_members WHERE group_id = ? AND node_id = ?`, id, n.ID); err != nil {
+				return err
+			}
+			delete(members, n.ID)
+		}
+	}
+	return nil
+}
+
+// syncSource 는 재복제 출처: 살아 있고 의심받지 않는 동기화된 구성원.
+func (s *Service) syncSource(g *Group) string {
+	for _, m := range g.Members {
+		n := s.nodes[m.NodeID]
+		if m.State == InSync && s.isUp(n) && !s.suspected(n) {
+			return n.URL
+		}
+	}
+	return ""
+}
+
+func (s *Service) fullyInSync(g *Group) bool {
+	if len(g.Members) < s.cfg.Replicas {
+		return false
+	}
+	for _, m := range g.Members {
+		if m.State != InSync || !s.isUp(s.nodes[m.NodeID]) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Service) isMember(g *Group, nodeID string) bool {
+	for _, m := range g.Members {
+		if m.NodeID == nodeID {
+			return true
+		}
+	}
+	return false
+}
+
+// otherMembers 는 skip 번째를 뺀 구성원 노드들이다(대체 후보가 그들과 zone 이 겹치지 않게).
+func (s *Service) otherMembers(g *Group, skip int) []*Node {
+	var out []*Node
+	for i, m := range g.Members {
+		if i == skip {
+			continue
+		}
+		if n := s.nodes[m.NodeID]; n != nil {
+			out = append(out, n)
+		} else {
+			out = append(out, &Node{ID: m.NodeID})
+		}
+	}
+	return out
+}
+
+// setMember 는 position 의 구성원을 바꾸거나(같은 위치) 끝에 더한다.
+func (s *Service) setMember(g *Group, position int, m Member) error {
+	if _, err := s.db.Exec(`INSERT OR REPLACE INTO members VALUES (?,?,?,?)`, g.ID, position, m.NodeID, m.State); err != nil {
+		return err
+	}
+	if position < len(g.Members) {
+		g.Members[position] = m
+	} else {
+		g.Members = append(g.Members, m)
+	}
+	return nil
+}
+
+func (s *Service) recordFormer(group uint32, nodeID string) error {
+	if _, err := s.db.Exec(`INSERT OR IGNORE INTO former_members VALUES (?, ?)`, group, nodeID); err != nil {
+		return err
+	}
+	if s.formerMembers[group] == nil {
+		s.formerMembers[group] = map[string]bool{}
+	}
+	s.formerMembers[group][nodeID] = true
+	return nil
+}
+
+func lastSeen(n *Node) time.Time {
+	if n == nil {
+		return time.Time{}
+	}
+	return n.LastSeen
+}

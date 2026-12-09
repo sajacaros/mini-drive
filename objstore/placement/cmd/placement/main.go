@@ -12,6 +12,7 @@
 //	PLACEMENT_GROUPS          유지할 그룹 수, 기본 3
 //	PLACEMENT_NODE_TIMEOUT    하트비트가 이만큼 없으면 다운, 기본 15s
 //	PLACEMENT_STARTUP_GRACE   기동 후 이 시간 동안은 새 그룹을 만들지 않는다, 기본 20s
+//	PLACEMENT_REPLACE_AFTER   이만큼 다운인 구성원은 대체하고 재복제한다, 기본 5m
 package main
 
 import (
@@ -76,6 +77,9 @@ func serve(log *slog.Logger) error {
 	}
 	if cfg.StartupGrace, err = time.ParseDuration(env("PLACEMENT_STARTUP_GRACE", "20s")); err != nil {
 		return fmt.Errorf("PLACEMENT_STARTUP_GRACE: %w", err)
+	}
+	if cfg.ReplaceAfter, err = time.ParseDuration(env("PLACEMENT_REPLACE_AFTER", "5m")); err != nil {
+		return fmt.Errorf("PLACEMENT_REPLACE_AFTER: %w", err)
 	}
 	dir := env("PLACEMENT_DATA_DIR", "/data")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
