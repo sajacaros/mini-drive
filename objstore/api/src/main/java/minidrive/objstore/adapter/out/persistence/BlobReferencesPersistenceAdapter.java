@@ -1,0 +1,39 @@
+package minidrive.objstore.adapter.out.persistence;
+
+import jakarta.persistence.EntityManager;
+import java.util.Collection;
+import java.util.List;
+import java.util.Set;
+import java.util.UUID;
+import java.util.stream.Collectors;
+import minidrive.objstore.application.port.out.BlobReferences;
+import minidrive.objstore.domain.object.BlobId;
+import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Transactional;
+
+/** 객체 세그먼트와 파트 세그먼트를 모두 본다 — 진행 중인 멀티파트의 파트도 살아 있는 데이터다. */
+@Component
+class BlobReferencesPersistenceAdapter implements BlobReferences {
+
+    private final EntityManager entityManager;
+
+    BlobReferencesPersistenceAdapter(EntityManager entityManager) {
+        this.entityManager = entityManager;
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public Set<BlobId> findReferenced(Collection<BlobId> ids) {
+        if (ids.isEmpty()) {
+            return Set.of();
+        }
+        @SuppressWarnings("unchecked")
+        List<UUID> found = entityManager.createNativeQuery("""
+                        select blob_id from object_segments where blob_id in (:ids)
+                        union
+                        select blob_id from part_segments where blob_id in (:ids)""", UUID.class)
+                .setParameter("ids", ids.stream().map(BlobId::value).toList())
+                .getResultList();
+        return found.stream().map(BlobId::new).collect(Collectors.toSet());
+    }
+}

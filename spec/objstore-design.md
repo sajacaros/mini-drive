@@ -255,7 +255,7 @@ docker-compose.yml           objectStorage = objstore 가 기본(처음엔 docke
 
 ### 알려진 한계 (2차 대상)
 
-- **공간 회수 없음.** 덮어쓰기·삭제·완료되지 않은 멀티파트가 남긴 blob 은 그대로 쌓인다. 복사가 blob 을 공유하므로 즉시 지울 수 없고,
+- ~~**공간 회수 없음.**~~ → 9절에서 해결(2차). 덮어쓰기·삭제·완료되지 않은 멀티파트가 남긴 blob 은 그대로 쌓인다. 복사가 blob 을 공유하므로 즉시 지울 수 없고,
   표시-정리 GC(유예 기간 포함)가 필요하다. 원본이 OneDrive 라 당장 문제는 아니지만 디스크 사용량을 지켜본다.
 - 오래된 미완료 멀티파트 업로드 정리, CRC 스크러버.
 - 버킷 하위 리소스(?acl, ?versioning …)·ListBuckets·DeleteBucket 미지원(501).
@@ -297,3 +297,14 @@ docker-compose.yml           objectStorage = objstore 가 기본(처음엔 docke
 - 중간에 죽으면: 매핑 커밋 전 꼬리는 기동 시 잘리고(기존 규칙), 은퇴 처리 전이면 다음 압축이 다시 한다.
   볼륨 행은 지웠는데 파일이 남았으면 기동 시 지운다.
 - 데이터 노드가 스스로 주기 실행(기본 1h)하고, 수동 실행 `POST /compact` 도 둔다.
+
+### 9.3 구현 결과 (2026-12-09, `feat/objstore-gc`)
+
+- API: `GarbageCollectionService`(애플리케이션) ← 포트 `BlobReferences`·`GarbageCandidates`·`ExclusiveRunner`(PG advisory lock)·`BlobStore.list`.
+  주기 실행(`OBJSTORE_GC_INTERVAL` 1h, `OBJSTORE_GC_GRACE` 24h), 수동 실행 `POST /_objstore/gc`(SigV4, `_` 가 들어가 버킷 경로와 겹치지 않음).
+  Flyway V2 `gc_candidates`.
+- 데이터 노드: `GET /blobs`, `POST /compact`, `GET /stats`, 주기 압축(`DATANODE_COMPACT_INTERVAL` 1h, `DATANODE_COMPACT_MIN_GARBAGE` 0.5).
+- 테스트: 수집 규칙은 포트 뒤를 모두 메모리로 바꾼 단위 테스트(유예·부활·표시와 정리 사이 경합·잠금), 실제 PG 통합 테스트(덮어쓰기·삭제·복사 공유·
+  진행 중/중단 멀티파트·잠금), 데이터 노드는 압축 중 읽기·쓰기 동시성(-race)·고아 파일 정리.
+- E2E(compose, 유예 0·볼륨 16 MiB): 객체 30개(90 MiB) 중 10개 삭제·10개 덮어쓰기 → 수집 2회로 blob 20개 삭제 →
+  압축으로 **100 MiB → 40 MiB**(살아 있는 데이터와 같음), 남은 객체 20개 바이트 일치. 게이트웨이 스모크·Mini Drive 통합 6종 재통과.
