@@ -6,8 +6,8 @@
 # 관리하기 위한 앵커다. 새 변수를 추가할 때 각 서비스에 따로 적지 않는다.
 x-backend-env: &backend-env
   DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-password}@db:5432/${POSTGRES_DB:-minidrive}
-  # 오브젝트 스토리지(objectStorage = RustFS, S3 호환). 클라이언트는 boto3(services/storage.py).
-  # 호스트는 반드시 소문자로 쓴다(서비스 키는 objectStorage). RustFS 는 SigV4 검증 때 Host 를 소문자로
+  # 오브젝트 스토리지(objectStorage = objstore, S3 호환). 클라이언트는 boto3(services/storage.py).
+  # 호스트는 반드시 소문자로 쓴다(서비스 키는 objectStorage). (RustFS 시절 함정) RustFS 는 SigV4 검증 때 Host 를 소문자로
   # 정규화하는데 boto3 는 presigned URL 을 적힌 대소문자 그대로 서명해, 대문자가 섞이면 403
   # SignatureDoesNotMatch 가 난다(2026-11 실측). 도커 DNS 는 대소문자를 가리지 않아 이름은 풀린다.
   S3_ENDPOINT: objectstorage:9000
@@ -146,56 +146,84 @@ services:
     networks:
       - minidrive
 
-  # ── objectStorage: RustFS (S3 호환 오브젝트 스토리지) ──────────────
-  # 2026-11: MinIO(커뮤니티판 지원 종료) → SeaweedFS → RustFS. 앱은 표준 S3 API 만 쓰므로
-  # (services/storage.py) 클라이언트(boto3)는 엔드포인트만 이쪽을 본다. 서비스 이름을 제품명이 아닌
-  # objectStorage 로 둔 건, 스토리지를 또 바꿔도 nginx Host·presigned URL·config 를 안 건드리기 위해서다.
-  # RustFS 는 S3 서버 단일 부품이라 SeaweedFS 의 master/volume/filer 같은 내부 구성이 없다.
-  # 이미지 태그는 고정한다 — latest 는 재빌드마다 S3 호환 동작이 바뀔 수 있다.
+  # ── objectStorage: objstore (S3 호환 오브젝트 스토리지) ──────────────
+  # 2026-11: MinIO(커뮤니티판 지원 종료) → SeaweedFS → RustFS → 2026-12: 직접 만든 objstore
+  # (spec/objstore-design.md, 『대규모 시스템 설계 기초 2』 9장). 앱은 표준 S3 API 만 쓰므로(services/storage.py)
+  # 클라이언트(boto3)는 엔드포인트만 이쪽을 본다. 서비스 이름을 제품명이 아닌 objectStorage 로 둔 건, 스토리지를
+  # 또 바꿔도 nginx Host·presigned URL·config 를 안 건드리기 위해서다.
+  #   objectStorage-init  기존 db 에 `objstore` DB 가 없으면 만든다(PG 초기화 스크립트는 빈 볼륨에서만 돈다)
+  #   objstore-datanode   데이터 노드(Go). 볼륨 파일 + 노드 로컬 SQLite
+  #   objectStorage       API 서비스(Spring Boot). 스키마(Flyway)·기본 버킷은 기동할 때 맞춘다
+  objectStorage-init:
+    image: pgvector/pgvector:pg16
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGHOST: db
+      PGUSER: ${POSTGRES_USER:-postgres}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-password}
+      PGDATABASE: ${POSTGRES_DB:-minidrive}
+      OBJSTORE_DB: ${OBJSTORE_DB:-objstore}
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        if [ "$$(psql -tAc "SELECT 1 FROM pg_database WHERE datname = '$$OBJSTORE_DB'")" != "1" ]; then
+          psql -c "CREATE DATABASE \"$$OBJSTORE_DB\""
+        fi
+        echo "objstore DB 준비: $$OBJSTORE_DB"
+    networks:
+      - minidrive
+
+  objstore-datanode:
+    build: ./objstore/datanode
+    image: objstore-datanode:latest
+    # 8080 호스트 비노출 — API 서비스만 부른다(공유 토큰 인증)
+    expose:
+      - "8080"
+    environment:
+      DATANODE_TOKEN: ${OBJSTORE_DATANODE_TOKEN:-change-me-datanode-token}
+    volumes:
+      - objstore_data:/data
+    healthcheck:
+      test: ["CMD", "/datanode", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    networks:
+      - minidrive
+
   objectStorage:
-    image: rustfs/rustfs:1.0.6
+    build: ./objstore/api
+    image: objstore-api:latest
     # 9000(S3) 호스트 비노출 — 내부 네트워크에서만 접근 (PRD 10 보안)
     expose:
       - "9000"
     environment:
-      RUSTFS_ADDRESS: 0.0.0.0:9000
-      # 웹 콘솔(9001)은 쓰지 않는다 — 노출면을 S3 API 하나로 줄인다.
-      RUSTFS_CONSOLE_ENABLE: "false"
-      # 이 키쌍이 유일한 관리자 identity 다. 버킷은 기본 비공개라 익명 요청은 403 이다 —
-      # 게이트웨이 모델(매 요청 인가)이 내부 네트워크에서 우회되지 않는다(PRD 7).
-      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY:-s3admin}
-      RUSTFS_SECRET_KEY: ${S3_SECRET_KEY:-change-me-in-production}
-    volumes:
-      - object_storage_data:/data
+      OBJSTORE_DB_HOST: db
+      OBJSTORE_DB: ${OBJSTORE_DB:-objstore}
+      OBJSTORE_DB_USER: ${POSTGRES_USER:-postgres}
+      OBJSTORE_DB_PASSWORD: ${POSTGRES_PASSWORD:-password}
+      OBJSTORE_DATANODE_URL: http://objstore-datanode:8080
+      OBJSTORE_DATANODE_TOKEN: ${OBJSTORE_DATANODE_TOKEN:-change-me-datanode-token}
+      # backend 와 같은 키 쌍이 유일한 관리자 identity 다. 익명 요청은 403 — 게이트웨이 모델(매 요청 인가)이
+      # 내부 네트워크에서 우회되지 않는다(PRD 7). 기본 버킷은 기동할 때 없으면 만든다.
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-s3admin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-change-me-in-production}
+      S3_BUCKET: ${S3_BUCKET:-minidrive}
+    depends_on:
+      objectStorage-init:
+        condition: service_completed_successfully
+      objstore-datanode:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/health"]
       interval: 10s
       timeout: 5s
-      retries: 10
-      start_period: 10s
-    networks:
-      - minidrive
-
-  # ── objectStorage 초기화 (버킷 생성, 이미 있으면 통과) ─────────────
-  objectStorage-init:
-    image: rustfs/rustfs:1.0.6
-    depends_on:
-      objectStorage:
-        condition: service_healthy
-    environment:
-      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-s3admin}
-      S3_SECRET_KEY: ${S3_SECRET_KEY:-change-me-in-production}
-      S3_BUCKET: ${S3_BUCKET:-minidrive}
-    # rc 는 RustFS 공식 클라이언트(이미지에 포함). 별칭 "local" 을 환경변수 URL 로 정의한다 —
-    # 키에 특수문자가 있어도 깨지지 않게 jq 로 URL 인코딩한다. --ignore-existing 이라 재기동해도 통과.
-    entrypoint: >
-      /bin/sh -ec '
-      enc() { printf %s "$$1" | jq -sRr @uri; };
-      export RC_CONFIG_DIR=$$(mktemp -d);
-      export RC_HOST_local="http://$$(enc "$$S3_ACCESS_KEY"):$$(enc "$$S3_SECRET_KEY")@objectstorage:9000";
-      rc bucket create "local/$$S3_BUCKET" --ignore-existing;
-      echo "objectStorage 초기화 완료: 버킷 $$S3_BUCKET 준비";
-      '
+      retries: 12
+      start_period: 30s
     networks:
       - minidrive
 
@@ -249,7 +277,7 @@ services:
       - minidrive
 
 volumes:
-  object_storage_data:
+  objstore_data:
   pg_data:
   redis_data:
 

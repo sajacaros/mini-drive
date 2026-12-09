@@ -16,6 +16,13 @@ check() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (expected $3, got $2)";
 
 json() { python3 -I -c "import json,sys; print(json.load(sys.stdin)$1)"; }
 
+# 스택이 막 떴으면 backend 가 준비될 때까지 기다린다(최대 90초)
+for _ in $(seq 1 45); do
+  [ "$(curl -s -o /dev/null -w '%{http_code}' $B/health)" = 200 ] && break
+  sleep 2
+done
+[ "$(curl -s -o /dev/null -w '%{http_code}' $B/health)" = 200 ] || { echo "게이트웨이 /health 가 200 이 아니다"; exit 1; }
+
 # 셋업(빈 DB) 또는 기존 admin 로그인
 curl -s -o /dev/null -X POST $B/api/setup -H 'Content-Type: application/json' \
   -d '{"admin_email":"admin@example.com","admin_password":"Adm1n!pass"}'
