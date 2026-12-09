@@ -1,0 +1,105 @@
+package placement
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"strconv"
+)
+
+const TokenHeader = "X-Objstore-Token"
+
+// Handler 는 배치 서비스 HTTP API 다. 호출자는 데이터 노드(하트비트)와 API 서비스(맵·배정)다.
+//
+//	POST /heartbeat   데이터 노드 상태 → {"drop_groups":[...]}
+//	GET  /cluster     클러스터 맵(그룹·구성원·노드)
+//	POST /assign      쓸 그룹 → {"group","primary","replicas"}. 없으면 503
+//	GET  /health      인증 없음
+func Handler(s *Service, token string, log *slog.Logger) http.Handler {
+	h := &handler{s: s, token: token, log: log}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, map[string]string{"status": "ok"}) })
+	mux.HandleFunc("POST /heartbeat", h.auth(h.heartbeat))
+	mux.HandleFunc("GET /cluster", h.auth(func(w http.ResponseWriter, r *http.Request) { writeJSON(w, s.Map()) }))
+	mux.HandleFunc("POST /assign", h.auth(h.assign))
+	return mux
+}
+
+type handler struct {
+	s     *Service
+	token string
+	log   *slog.Logger
+}
+
+func (h *handler) auth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if h.token != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get(TokenHeader)), []byte(h.token)) != 1 {
+			writeError(w, http.StatusUnauthorized, "토큰이 없거나 틀렸다")
+			return
+		}
+		next(w, r)
+	}
+}
+
+type heartbeatRequest struct {
+	ID            string         `json:"id"`
+	URL           string         `json:"url"`
+	Zone          string         `json:"zone"`
+	CapacityBytes uint64         `json:"capacity_bytes"`
+	FreeBytes     uint64         `json:"free_bytes"`
+	Groups        map[string]int `json:"groups"`
+}
+
+func (h *handler) heartbeat(w http.ResponseWriter, r *http.Request) {
+	var req heartbeatRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "하트비트 JSON 이 올바르지 않다")
+		return
+	}
+	groups := map[uint32]int{}
+	for k, v := range req.Groups {
+		g, err := strconv.ParseUint(k, 10, 32)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "그룹 id 가 숫자가 아니다: "+k)
+			return
+		}
+		groups[uint32(g)] = v
+	}
+	drop, err := h.s.Heartbeat(HeartbeatReport{ID: req.ID, URL: req.URL, Zone: req.Zone,
+		CapacityBytes: req.CapacityBytes, FreeBytes: req.FreeBytes, Groups: groups})
+	if err != nil {
+		h.log.Error("하트비트 처리 실패", "node", req.ID, "err", err)
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if drop == nil {
+		drop = []uint32{}
+	}
+	writeJSON(w, map[string][]uint32{"drop_groups": drop})
+}
+
+func (h *handler) assign(w http.ResponseWriter, r *http.Request) {
+	a, err := h.s.Assign()
+	if errors.Is(err, ErrNoWritableGroup) {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{"group": a.Group, "primary": a.Primary, "replicas": a.Replicas})
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}

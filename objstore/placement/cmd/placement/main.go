@@ -1,0 +1,136 @@
+// placement 는 objstore 의 배치 서비스다(spec/objstore-design.md 10절).
+//
+//	placement serve         HTTP 서버(기본)
+//	placement healthcheck   자기 /health 를 부른다(compose healthcheck 용)
+//
+// 환경 변수:
+//
+//	PLACEMENT_ADDR            기본 :8081
+//	PLACEMENT_DATA_DIR        기본 /data (placement.db)
+//	PLACEMENT_TOKEN           클러스터 공유 토큰. 비어 있으면 기동하지 않는다
+//	PLACEMENT_REPLICAS        그룹 크기(복제 수), 기본 3
+//	PLACEMENT_GROUPS          유지할 그룹 수, 기본 3
+//	PLACEMENT_NODE_TIMEOUT    하트비트가 이만큼 없으면 다운, 기본 30s
+//	PLACEMENT_STARTUP_GRACE   기동 후 이 시간 동안은 새 그룹을 만들지 않는다, 기본 20s
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"syscall"
+	"time"
+
+	"github.com/sajacaros/mini-drive/objstore/placement/internal/placement"
+)
+
+func env(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func main() {
+	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	cmd := "serve"
+	if len(os.Args) > 1 {
+		cmd = os.Args[1]
+	}
+	var err error
+	switch cmd {
+	case "serve":
+		err = serve(log)
+	case "healthcheck":
+		err = healthcheck()
+	default:
+		err = fmt.Errorf("알 수 없는 명령 %q (serve | healthcheck)", cmd)
+	}
+	if err != nil {
+		log.Error("종료", "err", err)
+		os.Exit(1)
+	}
+}
+
+func serve(log *slog.Logger) error {
+	token := os.Getenv("PLACEMENT_TOKEN")
+	if token == "" {
+		return errors.New("PLACEMENT_TOKEN 이 비어 있다")
+	}
+	cfg := placement.Config{Log: log}
+	var err error
+	if cfg.Replicas, err = strconv.Atoi(env("PLACEMENT_REPLICAS", "3")); err != nil {
+		return fmt.Errorf("PLACEMENT_REPLICAS: %w", err)
+	}
+	if cfg.DesiredGroups, err = strconv.Atoi(env("PLACEMENT_GROUPS", "3")); err != nil {
+		return fmt.Errorf("PLACEMENT_GROUPS: %w", err)
+	}
+	if cfg.NodeTimeout, err = time.ParseDuration(env("PLACEMENT_NODE_TIMEOUT", "30s")); err != nil {
+		return fmt.Errorf("PLACEMENT_NODE_TIMEOUT: %w", err)
+	}
+	if cfg.StartupGrace, err = time.ParseDuration(env("PLACEMENT_STARTUP_GRACE", "20s")); err != nil {
+		return fmt.Errorf("PLACEMENT_STARTUP_GRACE: %w", err)
+	}
+	dir := env("PLACEMENT_DATA_DIR", "/data")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	svc, err := placement.Open(filepath.Join(dir, "placement.db"), cfg)
+	if err != nil {
+		return err
+	}
+	defer svc.Close()
+
+	srv := &http.Server{Addr: env("PLACEMENT_ADDR", ":8081"), Handler: placement.Handler(svc, token, log),
+		ReadHeaderTimeout: 10 * time.Second}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := svc.Reconcile(); err != nil {
+					log.Error("클러스터 맵 맞추기 실패", "err", err)
+				}
+			}
+		}
+	}()
+	errc := make(chan error, 1)
+	go func() { errc <- srv.ListenAndServe() }()
+	log.Info("placement 기동", "addr", srv.Addr, "replicas", cfg.Replicas, "groups", cfg.DesiredGroups)
+	select {
+	case err := <-errc:
+		return err
+	case <-ctx.Done():
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return srv.Shutdown(shutdownCtx)
+}
+
+func healthcheck() error {
+	addr := env("PLACEMENT_ADDR", ":8081")
+	if addr[0] == ':' {
+		addr = "127.0.0.1" + addr
+	}
+	c := http.Client{Timeout: 3 * time.Second}
+	res, err := c.Get("http://" + addr + "/health")
+	if err != nil {
+		return err
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("health %d", res.StatusCode)
+	}
+	return nil
+}
