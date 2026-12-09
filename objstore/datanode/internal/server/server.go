@@ -8,6 +8,7 @@
 //	HEAD   /blobs/{id}   GET 과 같은 헤더
 //	DELETE /blobs/{id}   삭제 표시. 없어도 204
 //	POST   /compact      압축 실행(?min_garbage_ratio=, 기본 0.5) — 평소엔 주기 실행
+//	POST   /scrub        스크럽 실행(?rate_mb=, 0 이면 제한 없음) — 평소엔 주기 실행
 //	GET    /stats        디스크 사용 현황
 //	GET    /health       인증 없음
 package server
@@ -44,6 +45,7 @@ func New(st *store.Store, token string, log *slog.Logger) http.Handler {
 	mux.HandleFunc("GET /blobs", s.auth(s.list))
 	mux.HandleFunc("POST /compact", s.auth(s.compact))
 	mux.HandleFunc("GET /stats", s.auth(s.stats))
+	mux.HandleFunc("POST /scrub", s.auth(s.scrub))
 	mux.HandleFunc("GET /blobs/{id}", s.auth(s.get))
 	mux.HandleFunc("HEAD /blobs/{id}", s.auth(s.get))
 	mux.HandleFunc("DELETE /blobs/{id}", s.auth(s.delete))
@@ -114,6 +116,11 @@ func (s *Server) lookup(w http.ResponseWriter, r *http.Request) (*store.Blob, bo
 	b, err := s.store.Get(id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "blob 이 없다")
+		return nil, false
+	}
+	if errors.Is(err, store.ErrCorruptBlob) {
+		s.log.Error("손상된 blob 읽기 요청", "blob", id.String())
+		writeError(w, http.StatusInternalServerError, "손상된 blob 이다")
 		return nil, false
 	}
 	if err != nil {
@@ -220,6 +227,20 @@ func (s *Server) compact(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.log.Error("압축 실패", "err", err)
 		writeError(w, http.StatusInternalServerError, "압축 실패")
+		return
+	}
+	writeJSON(w, rep)
+}
+
+func (s *Server) scrub(w http.ResponseWriter, r *http.Request) {
+	rateMB, err := strconv.ParseInt(r.URL.Query().Get("rate_mb"), 10, 64)
+	if err != nil || rateMB < 0 {
+		rateMB = 0
+	}
+	rep, err := s.store.Scrub(rateMB << 20)
+	if err != nil {
+		s.log.Error("스크럽 실패", "err", err)
+		writeError(w, http.StatusInternalServerError, "스크럽 실패")
 		return
 	}
 	writeJSON(w, rep)

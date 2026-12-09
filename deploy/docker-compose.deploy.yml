@@ -218,6 +218,9 @@ services:
       DATANODE_VOLUME_MAX: ${DATANODE_VOLUME_MAX:-1073741824}   # 볼륨 봉인 크기(바이트)
       DATANODE_COMPACT_INTERVAL: ${DATANODE_COMPACT_INTERVAL:-1h}
       DATANODE_COMPACT_MIN_GARBAGE: ${DATANODE_COMPACT_MIN_GARBAGE:-0.5}
+      # 살아 있는 needle 을 다시 읽어 CRC·헤더를 확인한다(spec 9.5절). 디스크를 나눠 쓰게 속도를 묶는다
+      DATANODE_SCRUB_INTERVAL: ${DATANODE_SCRUB_INTERVAL:-24h}
+      DATANODE_SCRUB_RATE_MB: ${DATANODE_SCRUB_RATE_MB:-50}
     volumes:
       - objstore_data:/data
     healthcheck:

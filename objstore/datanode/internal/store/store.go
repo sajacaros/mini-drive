@@ -22,6 +22,8 @@ var (
 	ErrTooLarge  = errors.New("blob 이 허용 크기를 넘는다")
 	ErrChecksum  = errors.New("blob 체크섬이 맞지 않는다(데이터 손상)")
 	ErrCorrupt   = errors.New("볼륨 파일이 매핑보다 짧다(데이터 손실)")
+	// ErrCorruptBlob 은 스크러버가 손상을 확인한 blob 이다. 잘못된 바이트를 내주지 않으려고 읽기를 거절한다.
+	ErrCorruptBlob = errors.New("손상된 blob 이다(스크러버가 체크섬 불일치를 확인)")
 )
 
 // Options 는 저장 엔진 설정이다. 0 값은 기본값을 쓴다.
@@ -117,7 +119,33 @@ CREATE INDEX IF NOT EXISTS blobs_volume ON blobs(volume_id);`
 		db.Close()
 		return nil, fmt.Errorf("data.db 스키마: %w", err)
 	}
+	if err := migrate(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("data.db 마이그레이션: %w", err)
+	}
 	return db, nil
+}
+
+// migrations 는 PRAGMA user_version 순서대로 한 번씩 적용한다. 이미 운영 중인 data.db 도 기동하면서 따라온다.
+var migrations = []string{
+	// 1: 스크러버가 체크섬 불일치를 발견한 시각. 손상된 blob 은 내주지 않는다(spec 9.5절).
+	`ALTER TABLE blobs ADD COLUMN corrupt_at INTEGER`,
+}
+
+func migrate(db *sql.DB) error {
+	var version int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		return err
+	}
+	for i := version; i < len(migrations); i++ {
+		if _, err := db.Exec(migrations[i]); err != nil {
+			return fmt.Errorf("%d번: %w", i+1, err)
+		}
+		if _, err := db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, i+1)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Open 은 dir 의 저장 엔진을 연다. 없으면 만든다. 쓰다 만 볼륨 꼬리는 잘라 낸다.
@@ -398,13 +426,17 @@ func (s *Store) Get(id BlobID) (*Blob, error) {
 		var vol uint32
 		var off, length int64
 		var crc uint32
-		err := s.db.QueryRow(`SELECT volume_id, offset, length, crc32c FROM blobs WHERE blob_id = ? AND deleted_at IS NULL`,
-			id.String()).Scan(&vol, &off, &length, &crc)
+		var corruptAt sql.NullInt64
+		err := s.db.QueryRow(`SELECT volume_id, offset, length, crc32c, corrupt_at FROM blobs WHERE blob_id = ? AND deleted_at IS NULL`,
+			id.String()).Scan(&vol, &off, &length, &crc, &corruptAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
 		if err != nil {
 			return nil, err
+		}
+		if corruptAt.Valid {
+			return nil, ErrCorruptBlob
 		}
 		h, err := s.handles.acquire(vol)
 		if errors.Is(err, errRetired) {

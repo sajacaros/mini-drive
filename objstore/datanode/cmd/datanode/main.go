@@ -11,6 +11,8 @@
 //	DATANODE_VOLUME_MAX  볼륨 봉인 크기(바이트), 기본 1 GiB
 //	DATANODE_COMPACT_INTERVAL      압축 주기(Go duration, 기본 1h, 0 이면 끔)
 //	DATANODE_COMPACT_MIN_GARBAGE   이 비율 이상 쓰레기인 봉인 볼륨만 압축(기본 0.5)
+//	DATANODE_SCRUB_INTERVAL        스크럽 주기(기본 24h, 0 이면 끔)
+//	DATANODE_SCRUB_RATE_MB         스크럽 읽기 속도 상한(MiB/s, 기본 50)
 //	DATANODE_TOKEN       API 서비스와 공유하는 토큰. 비어 있으면 기동하지 않는다
 //	                     (DATANODE_INSECURE_NO_TOKEN=1 이면 인증 없이 기동 — 로컬 실험용)
 package main
@@ -100,6 +102,9 @@ func serve(log *slog.Logger, dir string) error {
 	if err := startCompaction(ctx, log, st); err != nil {
 		return err
 	}
+	if err := startScrubbing(ctx, log, st); err != nil {
+		return err
+	}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
 	log.Info("datanode 기동", "addr", srv.Addr, "dir", dir)
@@ -158,6 +163,43 @@ func startCompaction(ctx context.Context, log *slog.Logger, st *store.Store) err
 					log.Error("주기 압축 실패", "err", err)
 				} else if rep.Volumes > 0 {
 					log.Info("주기 압축", "volumes", rep.Volumes, "moved_blobs", rep.MovedBlobs, "reclaimed_bytes", rep.ReclaimedBytes)
+				}
+			}
+		}
+	}()
+	return nil
+}
+
+// startScrubbing 은 주기적으로 스크럽을 돌린다(spec/objstore-design.md 9.5절).
+func startScrubbing(ctx context.Context, log *slog.Logger, st *store.Store) error {
+	interval, err := time.ParseDuration(env("DATANODE_SCRUB_INTERVAL", "24h"))
+	if err != nil {
+		return fmt.Errorf("DATANODE_SCRUB_INTERVAL: %w", err)
+	}
+	rateMB, err := strconv.ParseInt(env("DATANODE_SCRUB_RATE_MB", "50"), 10, 64)
+	if err != nil || rateMB < 0 {
+		return fmt.Errorf("DATANODE_SCRUB_RATE_MB 는 0 이상의 정수다")
+	}
+	if interval <= 0 {
+		log.Info("주기 스크럽 꺼짐")
+		return nil
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				rep, err := st.Scrub(rateMB << 20)
+				switch {
+				case err != nil:
+					log.Error("스크럽 실패", "err", err)
+				case rep.NewCorrupt > 0:
+					log.Error("스크럽: 손상된 blob 발견", "new_corrupt", rep.NewCorrupt, "checked", rep.Checked)
+				default:
+					log.Info("스크럽 완료", "checked", rep.Checked, "bytes", rep.Bytes)
 				}
 			}
 		}
