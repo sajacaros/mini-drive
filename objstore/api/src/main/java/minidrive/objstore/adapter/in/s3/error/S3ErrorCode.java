@@ -23,10 +23,12 @@ public enum S3ErrorCode {
     INVALID_REQUEST("InvalidRequest", HttpStatus.BAD_REQUEST),
     KEY_TOO_LONG("KeyTooLongError", HttpStatus.BAD_REQUEST),
     MALFORMED_XML("MalformedXML", HttpStatus.BAD_REQUEST),
+    METHOD_NOT_ALLOWED("MethodNotAllowed", HttpStatus.METHOD_NOT_ALLOWED),
     MISSING_CONTENT_LENGTH("MissingContentLength", HttpStatus.LENGTH_REQUIRED),
     NO_SUCH_BUCKET("NoSuchBucket", HttpStatus.NOT_FOUND),
     NO_SUCH_KEY("NoSuchKey", HttpStatus.NOT_FOUND),
     NO_SUCH_UPLOAD("NoSuchUpload", HttpStatus.NOT_FOUND),
+    NO_SUCH_VERSION("NoSuchVersion", HttpStatus.NOT_FOUND),
     NOT_IMPLEMENTED("NotImplemented", HttpStatus.NOT_IMPLEMENTED),
     PRECONDITION_FAILED("PreconditionFailed", HttpStatus.PRECONDITION_FAILED),
     REQUEST_TIME_TOO_SKEWED("RequestTimeTooSkewed", HttpStatus.FORBIDDEN),
@@ -57,7 +59,9 @@ public enum S3ErrorCode {
             case BUCKET_NOT_FOUND -> NO_SUCH_BUCKET;
             case BUCKET_ALREADY_EXISTS -> BUCKET_ALREADY_OWNED_BY_YOU;
             case INVALID_KEY -> KEY_TOO_LONG;
-            case OBJECT_NOT_FOUND -> NO_SUCH_KEY;
+            case OBJECT_NOT_FOUND, OBJECT_DELETED -> NO_SUCH_KEY;
+            case VERSION_NOT_FOUND -> NO_SUCH_VERSION;
+            case VERSION_IS_DELETE_MARKER -> METHOD_NOT_ALLOWED;
             case UPLOAD_NOT_FOUND -> NO_SUCH_UPLOAD;
             case INVALID_PART -> INVALID_PART;
             case INVALID_PART_ORDER -> INVALID_PART_ORDER;

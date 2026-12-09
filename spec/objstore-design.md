@@ -327,3 +327,27 @@ docker-compose.yml           objectStorage = objstore 가 기본(처음엔 docke
 - 파일이 짧아 못 읽은 것만 손상으로 친다. 그 밖의 I/O 오류는 스크럽을 멈춘다(일시적 오류로 멀쩡한 blob 을 영영 못 읽게 만들지 않으려고).
 - 단일 노드라 고칠 수는 없다 — 원본(OneDrive)에서 다시 올린다. 3차 복제가 생기면 다른 사본으로 고친다.
 - `data.db` 에 `PRAGMA user_version` 마이그레이션을 들였다(1번: `corrupt_at`). 운영 중인 data.db 는 기동하면서 따라온다.
+
+### 9.6 버전 관리 (9장 "객체 버전", `feat/objstore-versioning`)
+
+Mini Drive 는 앱 레벨 버전을 쓰고 버킷 버전은 끈 채로 둔다 — 학습용이다. 끈 버킷의 동작은 1차와 같아야 한다.
+
+| 버킷 상태 | PUT | DELETE (versionId 없이) |
+|---|---|---|
+| 꺼짐(기본) | `null` 버전을 바꾼다 | `null` 버전을 지운다 |
+| 켜짐 | 새 버전 id | 새 **삭제 표시**(delete marker)를 최신으로 |
+| 일시 중지 | `null` 버전을 바꾼다(다른 버전은 남는다) | `null` id 의 삭제 표시 |
+
+- 버킷 상태는 꺼짐 → 켜짐 ↔ 일시 중지. 한 번 켜면 꺼짐으로 돌아갈 수 없다(S3 와 같음).
+- 메타데이터: `objects` 에 `is_latest`·`is_delete_marker`. 키마다 최신은 하나(부분 유니크 인덱스). 같은 키 쓰기는 지금처럼
+  advisory lock 으로 직렬화하고, 새 버전을 넣으면서 이전 최신의 표시를 내린다. `null` 버전을 바꿀 때는 지우고 새로 넣어
+  행 id 순서 = 버전 순서가 되게 한다(버전 목록을 최신순으로 줄 때 쓴다).
+- 최신이 삭제 표시면 GET 은 404(`x-amz-delete-marker: true`), 삭제 표시를 versionId 로 GET 하면 405. 특정 버전 삭제
+  (`?versionId=`)는 영구 삭제이고, 최신을 지우면 그다음 버전이 최신이 된다 — 삭제 표시를 지우면 객체가 "되살아난다".
+- API: PutBucketVersioning·GetBucketVersioning(`?versioning`), ListObjectVersions(`?versions`, prefix·key-marker·version-id-marker),
+  GET·HEAD·DELETE·복사 원본의 `versionId`, 응답 헤더 `x-amz-version-id`·`x-amz-delete-marker`.
+- 쓰레기 수집은 손대지 않는다 — 옛 버전도 세그먼트가 있으니 살아 있는 데이터로 친다.
+- 결과: Flyway V3. 도메인 `VersioningRules`(위 표)·`ObjectVersion = StoredObject | DeleteMarker`, 읽기 규칙은 `ObjectVersions` 한 곳.
+  AWS SDK 로 켜기·일시 중지, 덮어쓰기 이력, 삭제 표시·되살리기, 영구 삭제와 최신 승계, 버전 목록 이어 읽기, 버전 지정 복사·일괄 삭제를 확인(테스트 66개).
+  **V2 → V3 제자리 업그레이드**를 compose 로 재현해 기존 객체 목록·내용이 그대로인 것과 Mini Drive 통합 17종 통과를 확인했다.
+  버전 목록의 delimiter 는 지원하지 않는다(501).

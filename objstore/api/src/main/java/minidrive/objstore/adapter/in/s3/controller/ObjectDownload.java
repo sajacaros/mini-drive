@@ -9,6 +9,7 @@ import java.util.Arrays;
 import minidrive.objstore.adapter.in.s3.error.S3ErrorCode;
 import minidrive.objstore.adapter.in.s3.error.S3Exception;
 import minidrive.objstore.adapter.in.s3.request.MetadataHeaders;
+import minidrive.objstore.adapter.in.s3.request.VersionHeaders;
 import minidrive.objstore.adapter.in.s3.xml.S3Time;
 import minidrive.objstore.application.port.in.ObjectUseCase;
 import minidrive.objstore.domain.object.ByteRange;
@@ -70,6 +71,9 @@ final class ObjectDownload {
         response.setHeader(HttpHeaders.ETAG, object.etag().quoted());
         response.setHeader(HttpHeaders.LAST_MODIFIED, S3Time.http(object.lastModified()));
         response.setHeader(HttpHeaders.ACCEPT_RANGES, "bytes");
+        if (!object.versionId().isNull()) {
+            response.setHeader(VersionHeaders.VERSION_ID, object.versionId().value());
+        }
     }
 
     /** Range 가 있고, If-Range 가 없거나 현재 ETag 와 같을 때만 범위를 적용한다. */

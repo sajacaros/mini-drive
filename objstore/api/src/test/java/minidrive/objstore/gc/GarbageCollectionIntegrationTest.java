@@ -91,7 +91,7 @@ class GarbageCollectionIntegrationTest {
         BlobId first = put("overwrite");
         BlobId second = put("overwrite");
         BlobId removed = put("removed");
-        objects.delete(at("removed"));
+        objects.delete(at("removed"), Optional.empty());
 
         collectTwice();
 
@@ -103,13 +103,13 @@ class GarbageCollectionIntegrationTest {
     @Test
     void 복사본이_가리키는_blob_은_원본을_지워도_남는다() throws Exception {
         BlobId shared = put("copy/src");
-        objects.copy(at("copy/src"), at("copy/dst"), Optional.empty());
-        objects.delete(at("copy/src"));
+        objects.copy(at("copy/src"), Optional.empty(), at("copy/dst"), Optional.empty());
+        objects.delete(at("copy/src"), Optional.empty());
 
         collectTwice();
 
         assertThat(blobs.contains(shared)).isTrue();
-        assertThat(objects.head(at("copy/dst")).size()).isEqualTo(10);
+        assertThat(objects.head(at("copy/dst"), Optional.empty()).size()).isEqualTo(10);
     }
 
     @Test

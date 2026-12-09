@@ -11,6 +11,7 @@ import minidrive.objstore.domain.object.ByteRange;
 import minidrive.objstore.domain.object.ObjectLocator;
 import minidrive.objstore.domain.object.ObjectMetadata;
 import minidrive.objstore.domain.object.StoredObject;
+import minidrive.objstore.domain.object.VersionId;
 
 public interface MultipartUseCase {
 
@@ -21,7 +22,7 @@ public interface MultipartUseCase {
 
     /** 다른 객체(또는 그 범위)를 파트로 쓴다. 바이트를 옮기지 않는다. */
     Part uploadPartCopy(ObjectLocator target, UploadId uploadId, PartNumber number,
-                        ObjectLocator source, Optional<ByteRange> sourceRange);
+                        ObjectLocator source, Optional<VersionId> sourceVersion, Optional<ByteRange> sourceRange);
 
     PartsPage listParts(ObjectLocator target, UploadId uploadId, int afterPartNumber, int maxParts);
 

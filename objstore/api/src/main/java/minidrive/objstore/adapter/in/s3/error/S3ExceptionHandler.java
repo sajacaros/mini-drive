@@ -5,6 +5,8 @@ import minidrive.objstore.domain.error.ErrorType;
 import minidrive.objstore.domain.error.ObjstoreException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import minidrive.objstore.adapter.in.s3.request.VersionHeaders;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
@@ -20,7 +22,11 @@ class S3ExceptionHandler {
         if (e.type() == ErrorType.STORAGE_UNAVAILABLE) {
             log.error("데이터 저장소 오류: {} {}", request.getMethod(), request.getRequestURI(), e);
         }
-        return S3ErrorResponder.entity(request, S3ErrorCode.of(e.type()), e.getMessage());
+        HttpHeaders headers = new HttpHeaders();
+        if (e.type() == ErrorType.OBJECT_DELETED || e.type() == ErrorType.VERSION_IS_DELETE_MARKER) {
+            headers.set(VersionHeaders.DELETE_MARKER, "true");
+        }
+        return S3ErrorResponder.entity(request, S3ErrorCode.of(e.type()), e.getMessage(), headers);
     }
 
     @ExceptionHandler(S3Exception.class)

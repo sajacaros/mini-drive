@@ -1,8 +1,10 @@
 package minidrive.objstore.adapter.out.persistence;
 
+import java.util.Optional;
 import minidrive.objstore.application.port.out.BucketRepository;
 import minidrive.objstore.domain.bucket.Bucket;
 import minidrive.objstore.domain.bucket.BucketName;
+import minidrive.objstore.domain.bucket.VersioningStatus;
 import minidrive.objstore.domain.error.ErrorType;
 import minidrive.objstore.domain.error.ObjstoreException;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -22,6 +24,20 @@ class BucketPersistenceAdapter implements BucketRepository {
     @Transactional(readOnly = true)
     public boolean exists(BucketName name) {
         return buckets.existsByName(name.value());
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public Optional<Bucket> find(BucketName name) {
+        return buckets.findByName(name.value()).map(BucketEntity::toDomain);
+    }
+
+    @Override
+    @Transactional
+    public void updateVersioning(BucketName name, VersioningStatus status) {
+        buckets.findByName(name.value())
+                .orElseThrow(() -> new ObjstoreException(ErrorType.BUCKET_NOT_FOUND, "버킷이 없다: " + name))
+                .changeVersioning(status);
     }
 
     @Override

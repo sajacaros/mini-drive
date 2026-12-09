@@ -6,6 +6,7 @@ import minidrive.objstore.adapter.in.s3.error.S3ErrorCode;
 import minidrive.objstore.adapter.in.s3.error.S3Exception;
 import minidrive.objstore.domain.object.ByteRange;
 import minidrive.objstore.domain.object.ObjectLocator;
+import minidrive.objstore.domain.object.VersionId;
 
 /** x-amz-copy-source("/bucket/key" 또는 "bucket/key", URL 인코딩)와 x-amz-copy-source-range. */
 public final class CopySource {
@@ -16,20 +17,31 @@ public final class CopySource {
     private CopySource() {
     }
 
-    public static ObjectLocator locator(HttpServletRequest request) {
+    /** 복사 원본. versionId 가 없으면 최신 버전이다. */
+    public record Source(ObjectLocator locator, Optional<VersionId> versionId) {
+    }
+
+    public static Source source(HttpServletRequest request) {
         String raw = request.getHeader(HEADER);
         String source = raw.startsWith("/") ? raw.substring(1) : raw;
+        Optional<VersionId> versionId = Optional.empty();
         int query = source.indexOf('?');
         if (query >= 0) {
-            source = source.substring(0, query); // versionId 는 버전을 끈 1차에선 의미가 없다
+            String parameters = source.substring(query + 1);
+            source = source.substring(0, query);
+            for (String pair : parameters.split("&")) {
+                if (pair.startsWith("versionId=")) {
+                    versionId = VersionHeaders.parse(AwsUriEncoder.decode(pair.substring("versionId=".length())));
+                }
+            }
         }
         int slash = source.indexOf('/');
         if (slash <= 0 || slash == source.length() - 1) {
             throw new S3Exception(S3ErrorCode.INVALID_ARGUMENT, "x-amz-copy-source 형식이 올바르지 않다");
         }
-        return ObjectLocator.of(
+        return new Source(ObjectLocator.of(
                 AwsUriEncoder.decode(source.substring(0, slash)),
-                AwsUriEncoder.decode(source.substring(slash + 1)));
+                AwsUriEncoder.decode(source.substring(slash + 1))), versionId);
     }
 
     public static Optional<ByteRange> range(HttpServletRequest request) {

@@ -1,6 +1,7 @@
 package minidrive.objstore.application.port.in;
 
 import minidrive.objstore.domain.bucket.BucketName;
+import minidrive.objstore.domain.bucket.VersioningStatus;
 
 public interface BucketUseCase {
 
@@ -10,4 +11,9 @@ public interface BucketUseCase {
     void createIfMissing(BucketName name);
 
     boolean exists(BucketName name);
+
+    VersioningStatus versioning(BucketName name);
+
+    /** Enabled 또는 Suspended 로만 바꿀 수 있다. */
+    void changeVersioning(BucketName name, VersioningStatus status);
 }

@@ -16,10 +16,16 @@ public final class S3ErrorResponder {
     }
 
     public static ResponseEntity<byte[]> entity(HttpServletRequest request, S3ErrorCode code, String message) {
+        return entity(request, code, message, HttpHeaders.EMPTY);
+    }
+
+    public static ResponseEntity<byte[]> entity(HttpServletRequest request, S3ErrorCode code, String message,
+                                                HttpHeaders headers) {
         if (isHead(request)) {
-            return ResponseEntity.status(code.status()).build(); // HEAD 응답에는 본문이 없다
+            return ResponseEntity.status(code.status()).headers(headers).build(); // HEAD 응답에는 본문이 없다
         }
         return ResponseEntity.status(code.status())
+                .headers(headers)
                 .contentType(MediaType.APPLICATION_XML)
                 .body(body(request, code, message));
     }
