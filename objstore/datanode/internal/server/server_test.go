@@ -175,3 +175,14 @@ func TestListCompactStats(t *testing.T) {
 		t.Fatalf("stats %+v", st)
 	}
 }
+
+func TestScrubEndpoint(t *testing.T) {
+	ts := newServer(t)
+	do(t, "PUT", ts.URL+"/blobs", []byte("abc"), nil)
+	res := do(t, "POST", ts.URL+"/scrub", nil, nil)
+	var rep map[string]any
+	json.NewDecoder(res.Body).Decode(&rep)
+	if res.StatusCode != 200 || rep["checked"].(float64) != 1 || rep["new_corrupt"].(float64) != 0 {
+		t.Fatalf("%d %+v", res.StatusCode, rep)
+	}
+}

@@ -316,3 +316,14 @@ docker-compose.yml           objectStorage = objstore 가 기본(처음엔 docke
 - 시작한 지 `OBJSTORE_MULTIPART_EXPIRE_AFTER`(기본 7d) 가 지난 업로드를 중단한다. Mini Drive 는 재개 세션을 24h 뒤 스스로
   abort 하므로 이건 그 정리가 실패했을 때의 안전망이다.
 - 정비 스케줄러가 **업로드 만료 → 쓰레기 수집** 순서로 돈다. 수동 실행 `POST /_objstore/expire-uploads`.
+
+### 9.5 스크러버 (`feat/objstore-scrubber`)
+
+읽기 경로는 blob 을 **처음부터 끝까지** 읽을 때만 CRC 를 확인한다(3.4절). 아무도 읽지 않는 데이터나 Range 로만 읽히는 데이터의
+손상(비트 썩음·잘린 파일)은 스크러버만 찾는다.
+- 살아 있는 needle 마다 헤더(magic·blob id·길이)·데이터 CRC·저장된 CRC 를 확인한다. 기본 24h 마다, 50 MiB/s 이하로
+  (`DATANODE_SCRUB_INTERVAL`·`DATANODE_SCRUB_RATE_MB`), 수동 실행 `POST /scrub`.
+- 손상이면 `corrupt_at` 을 적고 그 blob 은 **내주지 않는다**(500) — 잘못된 바이트를 정상처럼 보내지 않는다. `GET /stats` 의 `corrupt_blobs`.
+- 파일이 짧아 못 읽은 것만 손상으로 친다. 그 밖의 I/O 오류는 스크럽을 멈춘다(일시적 오류로 멀쩡한 blob 을 영영 못 읽게 만들지 않으려고).
+- 단일 노드라 고칠 수는 없다 — 원본(OneDrive)에서 다시 올린다. 3차 복제가 생기면 다른 사본으로 고친다.
+- `data.db` 에 `PRAGMA user_version` 마이그레이션을 들였다(1번: `corrupt_at`). 운영 중인 data.db 는 기동하면서 따라온다.

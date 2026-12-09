@@ -50,6 +50,7 @@ type Stats struct {
 	LiveBytes     int64 `json:"live_bytes"`
 	LiveBlobs     int   `json:"live_blobs"`
 	DeletedBlobs  int   `json:"deleted_blobs"`
+	CorruptBlobs  int   `json:"corrupt_blobs"`
 }
 
 // needleSizeSQL 은 needleSize 와 같은 계산을 SQL 로 한 것이다(헤더 28 + 데이터 + CRC 4 를 8 바이트로 올림).
@@ -65,8 +66,9 @@ func (s *Store) Stats() (Stats, error) {
 	err = s.db.QueryRow(`SELECT
 			COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN `+needleSizeSQL+` END), 0),
 			COUNT(CASE WHEN deleted_at IS NULL THEN 1 END),
-			COUNT(deleted_at)
-		FROM blobs`).Scan(&st.LiveBytes, &st.LiveBlobs, &st.DeletedBlobs)
+			COUNT(deleted_at),
+			COUNT(CASE WHEN deleted_at IS NULL AND corrupt_at IS NOT NULL THEN 1 END)
+		FROM blobs`).Scan(&st.LiveBytes, &st.LiveBlobs, &st.DeletedBlobs, &st.CorruptBlobs)
 	return st, err
 }
 
