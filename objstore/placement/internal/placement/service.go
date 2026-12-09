@@ -377,43 +377,86 @@ func (s *Service) nextGroupID() uint32 {
 	return max + 1
 }
 
-// pickNodes 는 already 와 다른 zone 의 건강한 노드를 n 개 고른다. 소속 그룹이 적은 노드, 여유 공간이 큰 노드 순.
+// pickNodes 는 already 와 다른 zone 의 건강한 노드를 n 개 고른다. 하나씩 고르며 매번 이 순서로 비교한다:
+//  1. 이미 고른 노드들과 같은 그룹에 함께 들어 있는 횟수가 적은 노드 — 같은 노드 묶음이 여러 그룹에 되풀이되지
+//     않게 한다. 묶음이 퍼져야 노드 둘을 잃었을 때 여러 그룹이 함께 다치지 않고, 복구도 여러 노드로 나뉜다.
+//  2. 소속 그룹이 적은 노드, 3. 여유 공간이 큰 노드, 4. id.
+//
 // zone 이 모자라면 같은 zone 이라도 다른 노드를 쓴다(장애 도메인 분리를 포기하는 것이므로 경고를 남긴다).
 func (s *Service) pickNodes(already []*Node, n int) []*Node {
 	used := map[string]bool{}
 	usedZones := map[string]bool{}
+	picked := append([]*Node{}, already...)
 	for _, a := range already {
 		used[a.ID], usedZones[a.Zone] = true, true
 	}
-	candidates := s.upNodes()
 	memberships := s.membershipCounts()
-	sort.Slice(candidates, func(i, j int) bool {
-		a, b := candidates[i], candidates[j]
-		if memberships[a.ID] != memberships[b.ID] {
-			return memberships[a.ID] < memberships[b.ID]
-		}
-		if a.FreeBytes != b.FreeBytes {
-			return a.FreeBytes > b.FreeBytes
-		}
-		return a.ID < b.ID
-	})
-	var picked []*Node
-	for pass := 0; pass < 2 && len(picked) < n; pass++ {
-		for _, c := range candidates {
-			if len(picked) == n {
+	together := s.togetherCounts()
+	var out []*Node
+	for pass := 0; pass < 2 && len(out) < n; pass++ {
+		for len(out) < n {
+			var best *Node
+			bestShared := 0
+			for _, c := range s.upNodes() {
+				if used[c.ID] || (pass == 0 && usedZones[c.Zone]) {
+					continue
+				}
+				shared := 0
+				for _, p := range picked {
+					shared += together[pairKey(c.ID, p.ID)]
+				}
+				if best == nil || better(c, shared, best, bestShared, memberships) {
+					best, bestShared = c, shared
+				}
+			}
+			if best == nil {
 				break
 			}
-			if used[c.ID] || (pass == 0 && usedZones[c.Zone]) {
-				continue
-			}
 			if pass == 1 {
-				s.cfg.Log.Warn("zone 이 모자라 같은 zone 의 노드를 한 그룹에 넣는다", "node", c.ID, "zone", c.Zone)
+				s.cfg.Log.Warn("zone 이 모자라 같은 zone 의 노드를 한 그룹에 넣는다", "node", best.ID, "zone", best.Zone)
 			}
-			picked = append(picked, c)
-			used[c.ID], usedZones[c.Zone] = true, true
+			out = append(out, best)
+			picked = append(picked, best)
+			used[best.ID], usedZones[best.Zone] = true, true
 		}
 	}
-	return picked
+	return out
+}
+
+func better(c *Node, cShared int, b *Node, bShared int, memberships map[string]int) bool {
+	if cShared != bShared {
+		return cShared < bShared
+	}
+	if memberships[c.ID] != memberships[b.ID] {
+		return memberships[c.ID] < memberships[b.ID]
+	}
+	if c.FreeBytes != b.FreeBytes {
+		return c.FreeBytes > b.FreeBytes
+	}
+	return c.ID < b.ID
+}
+
+// togetherCounts 는 두 노드가 같은 복제 그룹에 함께 든 횟수다. 소거 코드 그룹은 모든 노드를 묶으므로 세지 않는다.
+func (s *Service) togetherCounts() map[string]int {
+	counts := map[string]int{}
+	for _, g := range s.groups {
+		if g.Scheme == SchemeEC {
+			continue
+		}
+		for i, a := range g.Members {
+			for _, b := range g.Members[i+1:] {
+				counts[pairKey(a.NodeID, b.NodeID)]++
+			}
+		}
+	}
+	return counts
+}
+
+func pairKey(a, b string) string {
+	if a > b {
+		a, b = b, a
+	}
+	return a + "|" + b
 }
 
 // primaryFirst 는 주 노드 역할이 가장 적은 노드를 맨 앞(주 노드)에 둔다 — 주 노드가 받기·복제를 맡으므로
