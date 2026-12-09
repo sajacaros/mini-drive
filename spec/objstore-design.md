@@ -47,13 +47,21 @@ RustFS 에서 겪은 함정은 우리 쪽에서 재현하지 않는다.
 ## 2. 구조 — 9장 그림 4 대응
 
 ```
-            ┌──────────────────────── objstore (컨테이너 1개, 1차) ────────────────────────┐
- boto3 ───▶ │ API 계층         SigV4 검증 · S3 요청 해석 · XML 응답/오류                       │
- nginx ───▶ │   │                                                                          │
- (presign)  │   ├──▶ 메타데이터 저장소 ──────────────▶ PostgreSQL `objstore` DB (기존 db 컨테이너)
-            │   └──▶ 데이터 저장소       volumes/*.dat (이어 쓰기) + data.db (SQLite, object_mapping)
-            └──────────────────────────────────────────────────────────────────────────────┘
+ boto3 ───▶ ┌─ API 서비스 (Spring Boot, compose: objectStorage) ─┐
+ nginx ───▶ │ SigV4 검증 · S3 요청 해석 · XML 응답/오류          │──▶ PostgreSQL `objstore` DB
+ (presign)  │ 메타데이터 읽기·쓰기                                │    (메타데이터 저장소, 기존 db 컨테이너)
+            └───────────────┬────────────────────────────────────┘
+                            │ 내부 HTTP (blob 단위: PUT / GET+Range / DELETE)
+            ┌───────────────▼────────── 데이터 노드 (Go, compose: objstore-datanode) ─┐
+            │ volumes/*.dat (이어 쓰기) + data.db (SQLite, object_mapping)             │
+            └──────────────────────────────────────────────────────────────────────────┘
 ```
+
+- **언어 분담** — 교재 그림 4의 역할 분담을 그대로 따른다.
+  - API 서비스 = **Spring Boot 4.x, JDK 25**(LTS). 상태가 없고, 요청 해석과 규칙이 대부분이다. Spring MVC + 가상 스레드(`spring.threads.virtual.enabled=true`)로 블로킹 스트리밍 코드를 단순하게 쓴다 — JDK 24부터 `synchronized` 가 가상 스레드를 고정(pinning)하지 않아 라이브러리 내부 잠금 걱정이 줄었다. 빌드는 Gradle(Kotlin DSL), 스키마는 Flyway, 조회는 Spring JDBC(`JdbcClient`), PG 드라이버는 pgjdbc + HikariCP. 이미지는 `eclipse-temurin:25-jre`.
+  - 데이터 노드 = **Go**. 바이트·파일·동시성을 다루는 쪽이라 Go 가 맞다(MinIO·SeaweedFS 도 Go). 표준 `net/http`, SQLite 는 cgo 가 필요 없는 `modernc.org/sqlite`, 이미지는 정적 바이너리 + distroless.
+  - 적합성 테스트는 **Python boto3** 로 쓴다. Mini Drive 가 실제로 쓰는 클라이언트라 가장 정직한 검증이다.
+  - 버전은 착수 시점의 최신 안정판으로 고정하고 `objstore/README.md` 에 적는다.
 
 - **저장소를 둘로 나눈 이유**
   - 메타데이터 → **PostgreSQL**. 교재에서 메타데이터 저장소는 별도 DB 서비스이고, 4차의 샤딩·목록 조회 실험도 PG 가 현실적이다. 이미 운영 중인 PG 라 백업·모니터링·`psql` 조회를 그대로 쓴다. 단 Mini Drive 의 `minidrive` DB 가 아니라 **같은 컨테이너의 별도 DB `objstore`** 를 쓴다 — 앱 DB 초기화(통합 테스트의 create_all 등)가 저장소 메타데이터를 건드리지 않게 한다.
@@ -61,9 +69,23 @@ RustFS 에서 겪은 함정은 우리 쪽에서 재현하지 않는다.
   - 두 저장소는 한 트랜잭션으로 묶이지 않는다. 그래서 순서를 고정한다(데이터 먼저, 메타데이터 나중 → 4절).
 
 - 교재처럼 **메타데이터(바뀜)와 데이터(안 바뀜)를 나눈다.** 데이터 저장소는 객체 이름을 모르고 blob ID(UUID)로만 일한다.
-- 1차는 한 프로세스지만, 데이터 저장소는 `DataNode` 인터페이스(`put_blob`/`read_blob`/`delete_blob`) 뒤에 둔다. 3차에서 이 인터페이스를 HTTP 로 바꿔 데이터 노드를 별도 컨테이너로 분리한다.
-- 언어: Python 3.12 + Starlette(라우팅은 S3 쿼리 조합으로 갈려서 FastAPI 의 경로 기반 라우팅이 오히려 방해된다) + uvicorn. 백엔드와 같은 생태계라 테스트에 boto3 를 그대로 쓴다.
-- 위치: 저장소 루트 `objstore/` (자체 Dockerfile·pyproject·tests).
+- 데이터 노드는 **1차부터 별도 컨테이너**다(1차는 1개). 3차에서는 노드 수를 늘리고 배치 서비스·복제만 붙이면 된다.
+- S3 요청은 같은 경로에서 쿼리 조합(`?uploads`, `?uploadId`, `?delete`, `?list-type=2` …)으로 갈리므로, 경로 매핑 대신 컨트롤러 하나에서 직접 분기한다.
+- 위치: 저장소 루트 `objstore/api/`(Gradle), `objstore/datanode/`(Go 모듈), `objstore/conformance/`(pytest + boto3).
+
+### 2.1 내부 프로토콜 (API 서비스 ↔ 데이터 노드)
+
+데이터 노드는 객체·버킷을 모르고 blob 만 안다. 인증은 내부 네트워크 + 공유 토큰 헤더(`X-Objstore-Token`) 하나.
+
+| 요청 | 동작 |
+|---|---|
+| `PUT /blobs` (본문 스트림, `Content-Length` 필수) | 저장 후 `201 {"blob_id","size","crc32"}` |
+| `GET /blobs/{id}` (`Range` 선택) | 200/206 스트림. 없으면 404 |
+| `DELETE /blobs/{id}` | 삭제 표시. 없어도 204 |
+| `GET /health` | 볼륨 디렉터리 쓰기 가능·SQLite 열림 확인 |
+
+- API 서비스는 클라이언트 본문을 받으면서 **MD5(ETag)·SHA256(서명 검증)** 을 계산해 그대로 데이터 노드로 흘려보낸다. 데이터 노드는 **CRC32** 를 계산한다.
+- SHA256 이 서명과 맞지 않거나 업로드가 중간에 끊기면 메타데이터를 쓰지 않고 `DELETE /blobs/{id}` 를 보낸다(실패해도 고아 blob 은 GC 몫).
 
 ## 3. 데이터 저장소 (9장 "데이터 저장소" 절)
 
@@ -76,9 +98,9 @@ RustFS 에서 겪은 함정은 우리 쪽에서 재현하지 않는다.
   magic(4) | blob_id(16) | length(8) | data(length) | crc32(4) | padding → 8바이트 정렬
   ```
 
-  헤더에 blob_id 를 넣어 두면 `data.db` 를 잃어도 볼륨을 처음부터 읽어 매핑을 다시 만들 수 있다(복구 도구 `objstore rebuild-index`).
+  헤더에 blob_id 를 넣어 두면 `data.db` 를 잃어도 볼륨을 처음부터 읽어 매핑을 다시 만들 수 있다(복구 명령 `datanode rebuild-index`).
 - 쓰기는 직렬이다(볼륨당 잠금 하나). 교재가 짚은 "코어가 많을수록 쓰기가 막힌다" 문제는 1차에선 받아들이고, 2차에서 쓰기 볼륨을 N개로 늘려 비교 측정한다.
-- 잠금을 오래 쥐지 않도록 본문은 먼저 임시 파일로 받는다(8 MiB 이하는 메모리). 이때 MD5(ETag)·SHA256(서명 검증)·CRC32 를 함께 계산하고, 다 받은 뒤 잠금을 잡고 이어 붙인 다음 `fsync` 한다.
+- 잠금을 오래 쥐지 않도록 데이터 노드는 본문을 먼저 임시 파일로 받는다(8 MiB 이하는 메모리). 받으면서 CRC32 를 계산하고, 다 받은 뒤 잠금을 잡고 이어 붙인 다음 `fsync` 하고 매핑을 커밋한다.
 
 ### 3.2 object_mapping (data.db, SQLite)
 
@@ -108,12 +130,13 @@ segment = (blob_id, blob_offset, length)   # 객체 바이트 = 세그먼트를 
 
 ### 3.4 읽기
 
-- 세그먼트를 따라가며 `os.pread` 로 청크(1 MiB)를 읽어 스트리밍한다. Range 는 세그먼트 경계를 넘어도 되게 계산한다.
+- API 서비스가 객체의 세그먼트 목록과 요청 Range 를 맞춰 "어느 blob 의 어디부터 몇 바이트"로 나누고, 세그먼트마다 데이터 노드에 `GET /blobs/{id}` + Range 를 보내 이어서 흘려보낸다. 세그먼트 경계를 넘는 Range 도 이렇게 처리된다.
+- 데이터 노드는 `ReadAt`(pread) 으로 읽어 스트리밍한다.
 - 체크섬: blob 을 **처음부터 끝까지** 읽는 경우에만 CRC 를 검증하고, 불일치면 응답을 끊고 로그를 남긴다(이미 보낸 헤더는 되돌릴 수 없으므로). 부분 읽기의 손상은 2차 스크러버가 잡는다.
 
 ## 4. 메타데이터 저장소 (9장 "메타데이터 저장소" 절)
 
-PostgreSQL 의 `objstore` DB, 드라이버는 백엔드와 같은 asyncpg(연결 풀). 스키마는 objstore 가 기동 시 직접 만든다(표가 적어 alembic 은 두지 않고, `schema_version` 표 하나로 순차 마이그레이션). 교재의 버킷·객체 표를 그대로 옮기되, 다음 단계(버전)를 위해 처음부터 `version_id` 를 둔다.
+PostgreSQL 의 `objstore` DB. API 서비스가 소유하고 스키마는 Flyway 로 관리한다. 교재의 버킷·객체 표를 그대로 옮기되, 다음 단계(버전)를 위해 처음부터 `version_id` 를 둔다.
 
 ```sql
 buckets(bucket_id PK, name UNIQUE, created_at)
@@ -141,13 +164,13 @@ multipart_parts(upload_id, part_number, blob_id, size, etag, created_at,
 ## 5. Mini Drive 에 끼우기
 
 - compose 서비스 이름·호스트는 그대로 `objectStorage` / `objectstorage:9000`. 백엔드·nginx 설정은 손대지 않는다.
-- `docker-compose.objstore.yml`(override)이 `objectStorage` 의 image 를 `objstore` 빌드로, `objectStorage-init` 을 objstore 이미지의 `objstore init` 으로 바꾼다. `init` 은 ① `objstore` DB 가 없으면 만들고(PG 초기화 스크립트는 빈 볼륨에서만 돌기 때문에 앱이 직접 한다) ② 스키마를 맞추고 ③ 버킷을 만든다.
-- objstore 는 `db` 에 `depends_on: service_healthy` 를 건다. 접속 정보는 기존 `POSTGRES_USER`/`POSTGRES_PASSWORD` 를 쓰고 DB 이름만 `OBJSTORE_DB`(기본 `objstore`)로 다르게 한다.
+- `docker-compose.objstore.yml`(override)이 `objectStorage` 를 API 서비스 빌드로 바꾸고, `objstore-datanode`(볼륨 `objstore_data`)를 더하고, `objectStorage-init` 을 API 이미지의 init 모드(`--objstore.init` 으로 기동해 할 일을 하고 종료)로 바꾼다. init 은 ① `objstore` DB 가 없으면 만들고(PG 초기화 스크립트는 빈 볼륨에서만 돌기 때문에 앱이 직접 한다) ② 스키마를 맞추고 ③ 버킷을 만든다.
+- API 서비스는 `db`·`objstore-datanode` 에 `depends_on: service_healthy` 를 걸고, 자기 `/health` 에서 둘 다 확인한다. 접속 정보는 기존 `POSTGRES_USER`/`POSTGRES_PASSWORD` 를 쓰고 DB 이름만 `OBJSTORE_DB`(기본 `objstore`)로 다르게 한다.
   ```
   docker compose -f docker-compose.yml -f docker-compose.objstore.yml up -d
   ```
   override 없이 띄우면 RustFS 그대로다. 둘 다 써 보다가 하나로 정리한다.
-- 볼륨 이름은 `objstore_data` 로 따로 둔다(RustFS 의 `object_storage_data` 와 섞지 않는다).
+- 데이터 노드 볼륨 이름은 `objstore_data` 로 따로 둔다(RustFS 의 `object_storage_data` 와 섞지 않는다).
 - 데이터 이전: 원본이 OneDrive 라 비워도 되지만, **rclone 으로 RustFS → objstore 한 번 복사**해 본다. 실데이터로 ListObjectsV2·PutObject·멀티파트를 돌려 보는 좋은 검증이다. DB 의 키가 그대로 유지되므로 Mini Drive 는 바로 이어서 동작한다.
 
 ## 6. 단계와 완료 조건
@@ -155,7 +178,8 @@ multipart_parts(upload_id, part_number, blob_id, size, etag, created_at,
 ### 1차 — 단일 노드로 RustFS 대체 (이 문서의 범위)
 - 1~5절 전부.
 - **완료 조건**
-  1. objstore 자체 테스트: needle 형식·rebuild-index, SigV4(botocore 로 만든 서명·presign 을 검증), 1절 표의 각 API 를 boto3 로 직접 호출하는 적합성 테스트.
+  1. 단위 테스트 — 데이터 노드(Go `testing`): needle 형식, 동시 PUT, rebuild-index, 꼬리 손상 복구. API 서비스(JUnit + Testcontainers PG): SigV4(AWS SDK v2 가 만든 헤더 서명·presign 을 검증), Range→세그먼트 분할, ETag 규칙.
+  1-1. 적합성 테스트(pytest + boto3): 1절 표의 각 API 를 Mini Drive 와 같은 클라이언트 설정으로 직접 호출.
   2. Mini Drive 통합 테스트 전체 통과 — 격리 스택(`-p minidrive-test`) + objstore override.
   3. 동시성: 업로드 10건 + Range 다운로드 20건을 동시에 돌려도 오류 없이 끝나고, 결과 바이트가 원본 MD5 와 일치(30명 규모 기준).
   4. 게이트웨이 curl 검증: 다운로드, 공유 링크 다운로드, 동영상 Range 요청(206), 텍스트 미리보기, 재개 업로드 중단·재개, 버전 복원.
@@ -169,7 +193,7 @@ multipart_parts(upload_id, part_number, blob_id, size, etag, created_at,
 - 측정: 쓰기 볼륨 1개 대 N개 처리량, SQLite 매핑 대 LSM(예: 메모리 맵 인덱스) 읽기 지연.
 
 ### 3차 — 분산과 내구성 (9장 "데이터 내구성", 그림 9~12)
-- 데이터 노드를 별도 컨테이너로 분리(3~6개), 배치 서비스(하트비트로 노드 상태 관리, 가상 클러스터 맵), 3중 복제(주 노드가 받아 부 노드로 복제), 노드 장애 시 재복제.
+- 데이터 노드를 3~6개로 늘리고, 배치 서비스(하트비트로 노드 상태 관리, 가상 클러스터 맵), 3중 복제(주 노드가 받아 부 노드로 복제), 노드 장애 시 재복제.
 - 이어서 소거 코드(4+2)를 직접 구현(GF(2⁸) 리드-솔로몬)해 복제와 저장 효율·복구 비용을 비교한다.
 
 ### 4차 (선택) — 메타데이터 확장 토론
@@ -181,7 +205,9 @@ multipart_parts(upload_id, part_number, blob_id, size, etag, created_at,
 |---|---|
 | SigV4 세부(정규화 규칙, 빈 쿼리값, 경로 인코딩) 불일치로 403 | botocore 가 만든 요청을 테스트 픽스처로 써서 같은 정규 요청을 만들었는지 비교 |
 | boto3 가 aws-chunked(스트리밍 서명) 로 보내는 경우 | Mini Drive 설정(`request_checksum_calculation=when_required`, http)에선 쓰지 않는다. 오면 `NotImplemented` 로 분명히 거절 |
-| Python 처리량 | 30명 규모면 디스크·네트워크가 먼저 막힐 가능성이 크다. uvicorn 워커 여러 개는 볼륨 쓰기 잠금을 프로세스 간에 나눠야 해서 1차는 **워커 1개 + 비동기 I/O(파일 읽기·쓰기는 스레드)** 로 가고, 6절 동시성 조건으로 확인한다 |
+| 바이트가 두 번 지나감(API → 데이터 노드) | 교재 구조 그대로의 비용. 같은 도커 네트워크라 30명 규모에선 문제 아님 — 6절 동시성 조건으로 확인 |
+| JVM 메모리 | `-XX:MaxRAMPercentage` 로 상한을 두고 compose 에 메모리 제한. 스트리밍만 하므로 힙에 본문을 올리지 않는다 |
+| 언어 셋(Java·Go·Python) 관리 부담 | 각자 독립 빌드(Dockerfile 멀티 스테이지)라 로컬엔 docker 만 있으면 된다 |
 | 볼륨 쓰기 잠금 대기 | 본문을 먼저 임시 파일로 받고 잠금은 "이어 붙이기 + fsync" 동안만 쥔다. 파트 상한이 10 MiB 라 잠금 시간은 디스크 쓰기 수십 ms 수준 |
 | PG 장애 = 저장소 장애 | Mini Drive 자체가 이미 같은 PG 에 의존하므로 새로 늘어나는 장애 지점은 아니다 |
 | 버그로 데이터 손상 | 원본은 OneDrive. RustFS 로 되돌리는 override 제거 한 줄 + DB 키 기준 재업로드 |
