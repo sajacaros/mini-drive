@@ -1,0 +1,176 @@
+# objstore — 직접 만드는 S3 호환 객체 저장소 (설계)
+
+> 상태: 설계 초안 (2026-12-09) · 브랜치 `feat/objstore`
+> 근거: 『가상 면접 사례로 배우는 대규모 시스템 설계 기초 2』 9장 "S3 유사 객체 저장소"
+> (정리 노트: `~/workspace/study/sysdesign-2-notes-sajacaros/ch09/대규모2_ch09.html`)
+
+## 0. 왜, 그리고 무엇을 지키나
+
+- 목적은 두 가지다. 9장 설계를 직접 구현해 보며 배우는 것, 그리고 Mini Drive 의 `objectStorage`(현재 RustFS 1.0.6)를 실제로 대체하는 것.
+- **데이터 전제**: 원본은 OneDrive 에서 관리한다(사용자 합의). 그래서 Mini Drive 저장소의 데이터는 잃어도 되고, 별도 백업은 두지 않는다. Mini Drive 가 원본이 되는 시점이 오면 이 전제를 다시 검토한다.
+- **불변 조건 하나: S3 호환.** Mini Drive 백엔드(`backend/app/services/storage.py`, boto3)와 nginx `/_s3/` 는 고치지 않는다. compose 에서 이미지만 바꿔 끼우고, 언제든 RustFS 로 되돌릴 수 있어야 한다.
+
+## 1. 구현 범위 — Mini Drive 가 실제로 쓰는 S3 API
+
+`storage.py` 와 운영 도구(rclone)가 부르는 것만 만든다. 나머지 S3 API 는 `501 NotImplemented`.
+
+| S3 동작 | HTTP | 호출처 | 비고 |
+|---|---|---|---|
+| HeadBucket | `HEAD /{b}` | `/health`, `bucket_exists` | 없으면 404 |
+| CreateBucket | `PUT /{b}` | `ensure_bucket`, 초기화 | 이미 있으면 `BucketAlreadyOwnedByYou` |
+| ListObjectsV2 | `GET /{b}?list-type=2` | `list_keys`, rclone | prefix, continuation-token, max-keys(1000) |
+| PutObject | `PUT /{b}/{k}` | `put`(10 MiB 이하) | Content-Type, `x-amz-meta-*` 저장 |
+| GetObject | `GET /{b}/{k}` | `get`, presigned(nginx) | **Range 필수**(텍스트 앞부분 미리보기, 동영상 탐색) |
+| HeadObject | `HEAD /{b}/{k}` | `stat` | 본문 없는 404 |
+| DeleteObject | `DELETE /{b}/{k}` | `delete` | 없어도 204 |
+| DeleteObjects | `POST /{b}?delete` | `delete_many` | Quiet 모드, 1000개 상한 |
+| CopyObject | `PUT /{b}/{k}` + `x-amz-copy-source` | `copy`(버전 스냅샷) | 5 GiB 미만 |
+| UploadPartCopy | `PUT ...?partNumber&uploadId` + copy-source | `copy`(5 GiB 이상) | 파일 상한이 10 GiB 라 필요 |
+| CreateMultipartUpload | `POST /{b}/{k}?uploads` | `create_multipart`, boto3 관리형 업로드 | |
+| UploadPart | `PUT /{b}/{k}?partNumber&uploadId` | `upload_part`(8 MiB), 관리형 업로드(10 MiB) | 같은 번호 재업로드는 덮어쓰기 |
+| ListParts | `GET /{b}/{k}?uploadId` | `list_parts`(재개 업로드) | part-number-marker 를 **제대로** 지킨다 |
+| CompleteMultipartUpload | `POST /{b}/{k}?uploadId` | `complete_multipart` | ETag 검증, 오름차순 검증 |
+| AbortMultipartUpload | `DELETE /{b}/{k}?uploadId` | `abort_multipart` | |
+| 헬스체크 | `GET /health` | compose healthcheck | 인증 없음 |
+
+인증은 **AWS SigV4** 두 형태를 모두 검증한다.
+- 헤더 서명(`Authorization: AWS4-HMAC-SHA256 ...`) — 백엔드 boto3 호출.
+- 쿼리 서명(`X-Amz-Signature`, 만료 검사) — nginx 가 프록시하는 presigned GET.
+
+자격 증명은 환경 변수의 키 쌍 하나(`S3_ACCESS_KEY`/`S3_SECRET_KEY`)뿐이다. IAM·버킷 정책은 만들지 않는다(9장의 IAM 상자는 "키 한 쌍 = 관리자"로 축소).
+
+RustFS 에서 겪은 함정은 우리 쪽에서 재현하지 않는다.
+- Host 대소문자: 서명 검증에 쓰는 Host 는 **받은 그대로** 쓴다(정규화하지 않음). 결과적으로 boto3 가 서명한 값과 일치한다.
+- `X-Real-IP`·`Forwarded` 헤더가 붙어도 거절하지 않는다(서명된 헤더 목록에 없는 헤더는 무시).
+
+## 2. 구조 — 9장 그림 4 대응
+
+```
+            ┌───────────────────────── objstore (컨테이너 1개, 1차) ─────────────────────────┐
+ boto3 ───▶ │ API 계층         SigV4 검증 · S3 요청 해석 · XML 응답/오류                         │
+ nginx ───▶ │   │                                                                            │
+ (presign)  │   ├──▶ 메타데이터 저장소   meta.db (SQLite): 버킷 · 객체 · 멀티파트            │
+            │   └──▶ 데이터 저장소       volumes/*.dat (이어 쓰기) + data.db (object_mapping)  │
+            └────────────────────────────────────────────────────────────────────────────────┘
+```
+
+- 교재처럼 **메타데이터(바뀜)와 데이터(안 바뀜)를 나눈다.** 데이터 저장소는 객체 이름을 모르고 blob ID(UUID)로만 일한다.
+- 1차는 한 프로세스지만, 데이터 저장소는 `DataNode` 인터페이스(`put_blob`/`read_blob`/`delete_blob`) 뒤에 둔다. 3차에서 이 인터페이스를 HTTP 로 바꿔 데이터 노드를 별도 컨테이너로 분리한다.
+- 언어: Python 3.12 + Starlette(라우팅은 S3 쿼리 조합으로 갈려서 FastAPI 의 경로 기반 라우팅이 오히려 방해된다) + uvicorn. 백엔드와 같은 생태계라 테스트에 boto3 를 그대로 쓴다.
+- 위치: 저장소 루트 `objstore/` (자체 Dockerfile·pyproject·tests).
+
+## 3. 데이터 저장소 (9장 "데이터 저장소" 절)
+
+### 3.1 볼륨 파일 — 작은 객체를 큰 파일 끝에 이어 붙인다
+
+- `volumes/{volume_id:08d}.dat`. 쓰기 가능한 볼륨은 한 번에 하나(교재의 "읽기·쓰기 파일"). 크기가 `VOLUME_MAX`(기본 1 GiB)를 넘으면 **봉인**(읽기 전용)하고 새 볼륨을 연다.
+- 한 blob 의 디스크 형식(needle):
+
+  ```
+  magic(4) | blob_id(16) | length(8) | data(length) | crc32(4) | padding → 8바이트 정렬
+  ```
+
+  헤더에 blob_id 를 넣어 두면 `data.db` 를 잃어도 볼륨을 처음부터 읽어 매핑을 다시 만들 수 있다(복구 도구 `objstore rebuild-index`).
+- 쓰기는 직렬이다(볼륨당 잠금 하나). 교재가 짚은 "코어가 많을수록 쓰기가 막힌다" 문제는 1차에선 받아들이고, 2차에서 쓰기 볼륨을 N개로 늘려 비교 측정한다.
+- 잠금을 오래 쥐지 않도록 본문은 먼저 임시 파일로 받는다(8 MiB 이하는 메모리). 이때 MD5(ETag)·SHA256(서명 검증)·CRC32 를 함께 계산하고, 다 받은 뒤 잠금을 잡고 이어 붙인 다음 `fsync` 한다.
+
+### 3.2 object_mapping (data.db, SQLite)
+
+| 컬럼 | 설명 |
+|---|---|
+| blob_id | UUID (PK) |
+| volume_id | 들어 있는 볼륨 |
+| offset | 볼륨 안 시작 위치(needle 헤더 기준) |
+| length | 데이터 바이트 수 |
+| crc32 | 체크섬 |
+| deleted_at | 삭제 표시(2차 GC 가 사용) |
+
+교재 결론대로 읽기가 많으니 B+트리(SQLite)를 쓴다. 노트에 적은 "실제 S3 는 LSM(ShardStore)" 토론거리는 2차 측정 항목으로 남긴다.
+
+### 3.3 객체 = blob 조각의 목록
+
+객체 데이터는 blob 하나가 아니라 **세그먼트 목록**으로 표현한다.
+
+```
+segment = (blob_id, blob_offset, length)   # 객체 바이트 = 세그먼트를 순서대로 이어 붙인 것
+```
+
+이렇게 하면 비싼 동작들이 메타데이터 조작으로 바뀐다.
+- **CompleteMultipartUpload** = 파트 blob 들을 순서대로 세그먼트로 적는 일. 교재는 "재조립에 몇 분"이라 했지만 바이트를 옮기지 않는다(노트의 "실제로는 메타데이터 한 줄"과 같은 결론).
+- **CopyObject / UploadPartCopy** = 원본 세그먼트(또는 그 범위)를 복사하는 일. 버전 스냅샷이 디스크를 더 쓰지 않는다.
+- 대가: blob 을 여러 객체가 공유하므로 **삭제가 곧 공간 회수가 아니다.** 회수는 2차의 GC 가 "어느 객체도 가리키지 않는 blob"을 찾아서 한다.
+
+### 3.4 읽기
+
+- 세그먼트를 따라가며 `os.pread` 로 청크(1 MiB)를 읽어 스트리밍한다. Range 는 세그먼트 경계를 넘어도 되게 계산한다.
+- 체크섬: blob 을 **처음부터 끝까지** 읽는 경우에만 CRC 를 검증하고, 불일치면 응답을 끊고 로그를 남긴다(이미 보낸 헤더는 되돌릴 수 없으므로). 부분 읽기의 손상은 2차 스크러버가 잡는다.
+
+## 4. 메타데이터 저장소 (9장 "메타데이터 저장소" 절)
+
+`meta.db` (SQLite, WAL 모드). 교재의 버킷·객체 표를 그대로 옮기되, 다음 단계(버전)를 위해 처음부터 `version_id` 를 둔다.
+
+```sql
+buckets(bucket_id PK, name UNIQUE, created_at)
+
+objects(
+  bucket_id, key, version_id,           -- 1차는 버전 끔: version_id = 'null' 한 행만
+  size, etag, content_type, user_meta JSON, created_at,
+  is_latest, is_delete_marker,
+  PRIMARY KEY (bucket_id, key, version_id)
+)
+object_segments(bucket_id, key, version_id, seq, blob_id, blob_offset, length)
+
+multipart_uploads(upload_id PK, bucket_id, key, content_type, user_meta, created_at)
+multipart_parts(upload_id, part_number, blob_id, size, etag, created_at,
+                PRIMARY KEY (upload_id, part_number))
+```
+
+- **목록 조회**: `(bucket_id, key)` 순서 인덱스로 `key > :start_after AND key LIKE :prefix || '%'` 를 1000개씩 읽는다. continuation-token 은 마지막 키를 base64 로 감싼 값. 교재가 다룬 "샤딩하면 목록 조회가 어려워진다" 문제는 단일 DB 라 1차엔 없다 — 4차 토론 항목.
+- **쓰기 순서**: 교재대로 데이터 먼저, 메타데이터 나중. 그 사이에 죽으면 고아 blob 이 남고, 2차 GC 가 치운다.
+- ETag: 단일 PUT 은 본문 MD5(hex). 멀티파트는 `md5(파트 MD5 바이너리 이어 붙임)-파트수` — S3 와 같은 규칙이라 boto3 가 이상하게 여기지 않는다.
+- 멀티파트 규칙: 파트 번호 1~10,000, 마지막을 뺀 파트는 5 MiB 이상(`EntityTooSmall`). Mini Drive 파트는 8 MiB / 10 MiB 라 통과한다.
+
+## 5. Mini Drive 에 끼우기
+
+- compose 서비스 이름·호스트는 그대로 `objectStorage` / `objectstorage:9000`. 백엔드·nginx 설정은 손대지 않는다.
+- `docker-compose.objstore.yml`(override)이 `objectStorage` 의 image 를 `objstore` 빌드로, `objectStorage-init` 을 objstore 이미지의 `objstore init-bucket` 으로 바꾼다.
+  ```
+  docker compose -f docker-compose.yml -f docker-compose.objstore.yml up -d
+  ```
+  override 없이 띄우면 RustFS 그대로다. 둘 다 써 보다가 하나로 정리한다.
+- 볼륨 이름은 `objstore_data` 로 따로 둔다(RustFS 의 `object_storage_data` 와 섞지 않는다).
+- 데이터 이전: 원본이 OneDrive 라 비워도 되지만, **rclone 으로 RustFS → objstore 한 번 복사**해 본다. 실데이터로 ListObjectsV2·PutObject·멀티파트를 돌려 보는 좋은 검증이다. DB 의 키가 그대로 유지되므로 Mini Drive 는 바로 이어서 동작한다.
+
+## 6. 단계와 완료 조건
+
+### 1차 — 단일 노드로 RustFS 대체 (이 문서의 범위)
+- 1~5절 전부.
+- **완료 조건**
+  1. objstore 자체 테스트: needle 형식·rebuild-index, SigV4(botocore 로 만든 서명·presign 을 검증), 1절 표의 각 API 를 boto3 로 직접 호출하는 적합성 테스트.
+  2. Mini Drive 통합 테스트 전체 통과 — 격리 스택(`-p minidrive-test`) + objstore override.
+  3. 게이트웨이 curl 검증: 다운로드, 공유 링크 다운로드, 동영상 Range 요청(206), 텍스트 미리보기, 재개 업로드 중단·재개, 버전 복원.
+  4. rclone 으로 RustFS → objstore 복사 후 개수·크기 일치.
+- **안 하는 것**: 버전(S3 버저닝), GC, 복제, 소거 코드, 성능 튜닝.
+
+### 2차 — 버전과 쓰레기 수집 (9장 "객체 버전", "쓰레기 수집")
+- 버킷 버저닝 켜기·끄기, `versionId` 로 조회, 삭제 표시(delete marker). Mini Drive 는 앱 레벨 버전을 쓰므로 학습용이다.
+- GC: 표시(살아 있는 세그먼트가 가리키는 blob 집합) → 정리(나머지 blob 에 deleted_at 표시) → 압축(쓰레기 비율이 높은 봉인 볼륨의 살아 있는 needle 을 새 볼륨으로 옮기고 매핑 교체, 옛 볼륨 삭제).
+- 오래된 미완료 멀티파트 정리, CRC 스크러버.
+- 측정: 쓰기 볼륨 1개 대 N개 처리량, SQLite 매핑 대 LSM(예: 메모리 맵 인덱스) 읽기 지연.
+
+### 3차 — 분산과 내구성 (9장 "데이터 내구성", 그림 9~12)
+- 데이터 노드를 별도 컨테이너로 분리(3~6개), 배치 서비스(하트비트로 노드 상태 관리, 가상 클러스터 맵), 3중 복제(주 노드가 받아 부 노드로 복제), 노드 장애 시 재복제.
+- 이어서 소거 코드(4+2)를 직접 구현(GF(2⁸) 리드-솔로몬)해 복제와 저장 효율·복구 비용을 비교한다.
+
+### 4차 (선택) — 메타데이터 확장 토론
+- `hash(bucket_id, key)` 샤딩을 실험하고, 샤딩 때문에 어려워진 목록 조회를 교재 방식(샤드별 조회 후 병합 / 목록 전용 비정규화 표)으로 풀어 본다.
+
+## 7. 위험과 대응
+
+| 위험 | 대응 |
+|---|---|
+| SigV4 세부(정규화 규칙, 빈 쿼리값, 경로 인코딩) 불일치로 403 | botocore 가 만든 요청을 테스트 픽스처로 써서 같은 정규 요청을 만들었는지 비교 |
+| boto3 가 aws-chunked(스트리밍 서명) 로 보내는 경우 | Mini Drive 설정(`request_checksum_calculation=when_required`, http)에선 쓰지 않는다. 오면 `NotImplemented` 로 분명히 거절 |
+| Python 처리량 | 사용자 1명이라 1차에선 문제 아님. 측정만 해 두고, 필요하면 읽기 경로부터 최적화 |
+| 버그로 데이터 손상 | 원본은 OneDrive. RustFS 로 되돌리는 override 제거 한 줄 + DB 키 기준 재업로드 |
+| 볼륨 파일 꼬리 손상(쓰기 도중 강제 종료) | 기동 시 쓰기 볼륨 끝을 검사해 매핑에 없는 꼬리를 잘라 낸다 |
