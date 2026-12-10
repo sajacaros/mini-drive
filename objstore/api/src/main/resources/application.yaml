@@ -14,13 +14,20 @@ spring:
   main:
     banner-mode: off
   datasource:
-    url: jdbc:postgresql://${OBJSTORE_DB_HOST:localhost}:${OBJSTORE_DB_PORT:5432}/${OBJSTORE_DB:objstore}
+    url: jdbc:postgresql://${OBJSTORE_DB_HOST:localhost}:${OBJSTORE_DB_PORT:5432}/${OBJSTORE_DB:objstore}?reWriteBatchedInserts=true
     username: ${OBJSTORE_DB_USER:postgres}
     password: ${OBJSTORE_DB_PASSWORD:password}
   jpa:
     open-in-view: false
     hibernate:
       ddl-auto: validate
+    properties:
+      hibernate:
+        # 스트라이프(spec 4.4절)로 큰 객체는 세그먼트 행이 수천 개다 — 한 줄씩 보내지 않고 묶어 보낸다
+        jdbc.batch_size: 500
+        order_inserts: true
+        # 멀티파트 완료가 파트마다 세그먼트를 따로 읽지 않게(파트 1만 개 → 질의 1만 번) 묶어 읽는다
+        default_batch_fetch_size: 100
   mvc:
     # PUT 본문이 application/x-www-form-urlencoded 여도 객체 데이터다 — 폼으로 해석하지 않는다.
     formcontent:
