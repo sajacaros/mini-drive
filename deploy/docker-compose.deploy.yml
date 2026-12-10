@@ -65,9 +65,12 @@ x-datanode-env: &datanode-env
   DATANODE_WRITE_VOLUMES: ${DATANODE_WRITE_VOLUMES:-}
   DATANODE_COMPACT_INTERVAL: ${DATANODE_COMPACT_INTERVAL:-1h}
   DATANODE_COMPACT_MIN_GARBAGE: ${DATANODE_COMPACT_MIN_GARBAGE:-0.5}
-  # 살아 있는 needle 을 다시 읽어 CRC·헤더를 확인한다(spec 5.4절). 디스크를 나눠 쓰게 속도를 묶는다
+  # 봉인 볼륨은 파일 전체 체크섬으로 한 번에, 다르면·쓰기 볼륨은 needle 마다 CRC·헤더를 확인한다(spec 5.4절).
+  # 디스크를 나눠 쓰게 속도를 묶는다(봉인할 때 체크섬 계산도 같은 상한)
   DATANODE_SCRUB_INTERVAL: ${DATANODE_SCRUB_INTERVAL:-24h}
   DATANODE_SCRUB_RATE_MB: ${DATANODE_SCRUB_RATE_MB:-50}
+  # 손상 표시된 사본을 같은 그룹의 성한 사본으로 고치는 주기(spec 3.5절). 손상을 찾으면 주기를 기다리지 않고 바로 돈다
+  DATANODE_HEAL_INTERVAL: ${DATANODE_HEAL_INTERVAL:-1m}
 
 # 데이터 노드의 공통 정의(spec/objstore-design.md 2.4절). 노드마다 id·DC·주소·볼륨만 다르다(호스트는 기본값 = 노드 id).
 # 병합(<<)은 얕아서 environment 는 노드마다 *datanode-env 를 다시 병합한다.
