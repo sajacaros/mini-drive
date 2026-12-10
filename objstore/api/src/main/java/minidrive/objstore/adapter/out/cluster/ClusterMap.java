@@ -1,6 +1,7 @@
 package minidrive.objstore.adapter.out.cluster;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
@@ -61,6 +62,18 @@ record ClusterMap(List<GroupView> groups) {
 
     /** 소거 코드 읽기에 싣는 조각 경로. code 는 부호 "k+m", urls 는 k+m 개. */
     record ShardRoute(String code, List<String> urls, List<Integer> unavailable) {
+
+        /** 이번 요청에서 닿지 못한 노드의 조각 번호를 힌트에 더한다(코디네이터가 다시 기다리지 않게). */
+        ShardRoute withUnreachable(Collection<String> nodeUrls) {
+            if (nodeUrls.isEmpty()) {
+                return this;
+            }
+            List<Integer> merged = IntStream.range(0, urls.size())
+                    .filter(i -> unavailable.contains(i) || nodeUrls.contains(urls.get(i)))
+                    .boxed()
+                    .toList();
+            return new ShardRoute(code, urls, merged);
+        }
     }
 
     /**

@@ -280,6 +280,32 @@ class ClusterBlobStoreTest {
     }
 
     @Test
+    void 소거_코드_읽기는_이번_요청에서_닿지_못한_구성원의_조각을_코디네이터에_힌트로_준다() throws IOException {
+        ClusterMap ecMap = new ClusterMap(List.of(new GroupView(7, "ec", 4, 2, true, List.of(
+                member("p", "in_sync", true), member("q", "in_sync", true), member("r", "in_sync", true),
+                member("s", "in_sync", false), member("t", "in_sync", true), member("u", "in_sync", true)))));
+        PlacementClient ecPlacement = new PlacementClient(null) {
+            @Override
+            ClusterMap fetchMap() {
+                return ecMap;
+            }
+
+            @Override
+            void suspect(List<String> nodeUrls) {
+                ecSuspected.addAll(nodeUrls);
+            }
+        };
+        ClusterBlobStore ecStore = new ClusterBlobStore(ecPlacement,
+                new ClusterMapCache(ecPlacement, Duration.ofSeconds(5), Clock.systemUTC()), nodes);
+        downNodes.addAll(List.of("http://p", "http://q"));
+        ecStore.open(segmentIn(7)).close();
+        assertThat(readFrom).containsExactly("http://p", "http://q", "http://r");
+        assertThat(shardHeaders.get(1).orElseThrow().unavailable()).as("p 를 시도한 뒤 q 에게").containsExactly(0, 3);
+        assertThat(shardHeaders.get(2).orElseThrow().unavailable()).as("맵의 다운(s) + 이번 요청의 p·q").containsExactly(0, 1, 3);
+        assertThat(ecSuspected).containsExactly("http://p", "http://q");
+    }
+
+    @Test
     void 배치_서비스가_죽어_있어도_읽기는_된다() throws IOException {
         PlacementClient deadPlacement = new PlacementClient(null) {
             @Override

@@ -73,7 +73,10 @@ class ClusterBlobStore implements BlobStore {
         List<String> unreachable = new ArrayList<>();
         for (MemberView member : group.readable()) {
             try {
-                DataNodeClient.Opened opened = nodes.open(member.url(), segment, group.shardRoute());
+                // 이 요청에서 이미 닿지 못한 구성원의 조각은 코디네이터에 힌트로 준다 — 맵이 아직 모르는 동안에도
+                // 코디네이터가 그 노드들에 조각마다 연결 제한을 기다리지 않게(E2E: 8+4 조각 넷 손실 첫 요청 42초)
+                DataNodeClient.Opened opened = nodes.open(member.url(), segment,
+                        group.shardRoute().map(route -> route.withUnreachable(unreachable)));
                 unreachable.addAll(opened.unreachable());
                 if (!unreachable.isEmpty()) {
                     suspects.report(unreachable);
