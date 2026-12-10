@@ -33,9 +33,9 @@ class ClusterBlobStoreTest {
     }
 
     private final ClusterMap clusterMap = new ClusterMap(List.of(
-            new GroupView(1, "replica", false, List.of(member("a", "in_sync", false), member("b", "syncing", true),
+            new GroupView(1, "replica", 0, 0, false, List.of(member("a", "in_sync", false), member("b", "syncing", true),
                     member("c", "in_sync", true))),
-            new GroupView(2, "replica", true, List.of(member("c", "in_sync", true), member("d", "in_sync", true),
+            new GroupView(2, "replica", 0, 0, true, List.of(member("c", "in_sync", true), member("d", "in_sync", true),
                     member("e", "in_sync", true)))));
 
     private final PlacementClient placement = new PlacementClient(null) {
@@ -47,7 +47,7 @@ class ClusterBlobStoreTest {
         @Override
         Assignment assign(long size) {
             assignedSizes.add(size);
-            return new Assignment(2, "replica", "http://c", List.of("http://d", "http://e"), List.of());
+            return new Assignment(2, "replica", 0, 0, "http://c", List.of("http://d", "http://e"), List.of());
         }
 
         @Override
@@ -155,7 +155,7 @@ class ClusterBlobStoreTest {
 
     @Test
     void 소거_코드_그룹은_구성원_목록을_조각_순서로_실어_읽는다() throws IOException {
-        ClusterMap ecMap = new ClusterMap(List.of(new GroupView(7, "ec", true, List.of(
+        ClusterMap ecMap = new ClusterMap(List.of(new GroupView(7, "ec", 4, 2, true, List.of(
                 member("p", "in_sync", true), member("q", "in_sync", true), member("r", "syncing", true),
                 member("s", "in_sync", false), member("t", "in_sync", true), member("u", "in_sync", true)))));
         PlacementClient ecPlacement = new PlacementClient(null) {
@@ -171,6 +171,7 @@ class ClusterBlobStoreTest {
         ClusterMap.ShardRoute route = shardHeaders.getLast().orElseThrow();
         assertThat(route.urls()).containsExactly("http://p", "http://q", "http://r", "http://s", "http://t", "http://u");
         assertThat(route.unavailable()).as("채우는 중(r)·다운(s)").containsExactly(2, 3);
+        assertThat(route.code()).isEqualTo("4+2");
         // 복제 그룹 읽기에는 조각 목록이 없다
         store.open(segmentIn(1)).close();
         assertThat(shardHeaders.getLast()).isEmpty();
@@ -216,7 +217,7 @@ class ClusterBlobStoreTest {
 
     @Test
     void 소거_코드_코디네이터가_조각을_모을_수_없다고_답하면_다른_구성원에_묻지_않는다() {
-        ClusterMap ecMap = new ClusterMap(List.of(new GroupView(7, "ec", true, List.of(
+        ClusterMap ecMap = new ClusterMap(List.of(new GroupView(7, "ec", 4, 2, true, List.of(
                 member("p", "in_sync", true), member("q", "in_sync", true), member("r", "in_sync", true),
                 member("s", "in_sync", true), member("t", "in_sync", true), member("u", "in_sync", true)))));
         PlacementClient ecPlacement = new PlacementClient(null) {

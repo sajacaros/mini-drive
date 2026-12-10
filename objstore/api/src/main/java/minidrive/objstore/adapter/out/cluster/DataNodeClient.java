@@ -19,6 +19,8 @@ class DataNodeClient {
     static final String REPLICAS_HEADER = "X-Objstore-Replicas";
     /** 소거 코드 그룹의 구성원 주소(조각 순서). 쓰기면 주 노드가 조각을 흩고, 읽기면 받은 노드가 조각을 모은다. */
     static final String SHARDS_HEADER = "X-Objstore-Shards";
+    /** 소거 코드 그룹의 부호 "k+m"(예: 8+4). 노드는 조각 수로 부호를 짐작하지 않는다(spec 10.11절). */
+    static final String CODE_HEADER = "X-Objstore-Code";
     /** 닿지 않는다고 알려진 조각 번호. 받은 노드가 그 조각을 가장 나중에 시도한다(멈춘 노드 이름 풀이를 기다리지 않게). */
     static final String UNAVAILABLE_HEADER = "X-Objstore-Shards-Unavailable";
 
@@ -55,6 +57,7 @@ class DataNodeClient {
                     .headers(headers -> {
                         if (target.erasure()) {
                             headers.set(SHARDS_HEADER, String.join(",", target.members()));
+                            headers.set(CODE_HEADER, target.code());
                         } else {
                             headers.set(REPLICAS_HEADER, String.join(",", target.replicas()));
                         }
@@ -94,6 +97,7 @@ class DataNodeClient {
                     .header("Range", "bytes=%d-%d".formatted(segment.offset(), last))
                     .headers(headers -> shards.ifPresent(route -> {
                         headers.set(SHARDS_HEADER, String.join(",", route.urls()));
+                        headers.set(CODE_HEADER, route.code());
                         if (!route.unavailable().isEmpty()) {
                             headers.set(UNAVAILABLE_HEADER, route.unavailable().stream().map(String::valueOf)
                                     .collect(Collectors.joining(",")));

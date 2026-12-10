@@ -16,14 +16,24 @@ record ClusterMap(List<GroupView> groups) {
         groups = groups == null ? List.of() : List.copyOf(groups);
     }
 
-    record GroupView(int id, String scheme, boolean writable, List<MemberView> members) {
+    /**
+     * @param dataShards   소거 코드 그룹의 데이터 조각 수 k(복제 그룹이면 없음). 3-3 의 배치 서비스는 보내지 않는다 — 그때는 4+2 뿐이었다
+     * @param parityShards 소거 코드 그룹의 패리티 조각 수 m
+     */
+    record GroupView(int id, String scheme, @JsonProperty("data_shards") Integer dataShards,
+            @JsonProperty("parity_shards") Integer parityShards, boolean writable, List<MemberView> members) {
 
         boolean erasure() {
             return "ec".equals(scheme);
         }
 
+        /** 소거 코드 부호 "k+m". 데이터 노드에 X-Objstore-Code 로 그대로 싣는다. */
+        String code() {
+            return erasureCode(dataShards, parityShards);
+        }
+
         /**
-         * 소거 코드 그룹이면 조각 경로: 구성원 주소(조각 순서 — 내려간·채우는 중인 구성원도 자리를 지킨다)와,
+         * 소거 코드 그룹이면 조각 경로: 부호, 구성원 주소(조각 순서 — 내려간·채우는 중인 구성원도 자리를 지킨다)와,
          * 닿지 않는다고 알려진 조각 번호(다운·의심·채우는 중). 받는 노드는 그 조각을 가장 나중에 시도한다.
          */
         Optional<ShardRoute> shardRoute() {
@@ -34,7 +44,7 @@ record ClusterMap(List<GroupView> groups) {
                     .filter(i -> !members.get(i).inSync() || !members.get(i).healthy())
                     .boxed()
                     .toList();
-            return Optional.of(new ShardRoute(members.stream().map(MemberView::url).toList(), unavailable));
+            return Optional.of(new ShardRoute(code(), members.stream().map(MemberView::url).toList(), unavailable));
         }
 
         /**
@@ -49,8 +59,17 @@ record ClusterMap(List<GroupView> groups) {
         }
     }
 
-    /** 소거 코드 읽기에 싣는 조각 경로. */
-    record ShardRoute(List<String> urls, List<Integer> unavailable) {
+    /** 소거 코드 읽기에 싣는 조각 경로. code 는 부호 "k+m", urls 는 k+m 개. */
+    record ShardRoute(String code, List<String> urls, List<Integer> unavailable) {
+    }
+
+    /**
+     * 부호를 "k+m" 으로 쓴다. 부호가 없으면(3-3 의 배치 서비스) 그때의 유일한 부호 4+2.
+     * 상자형(Integer)인 건 JSON 에 없을 수 있어서다 — 복제 그룹은 부호를 싣지 않고, Jackson 3 은 빠진 원시형을 거절한다.
+     */
+    static String erasureCode(Integer dataShards, Integer parityShards) {
+        return dataShards != null && parityShards != null && dataShards > 0 && parityShards > 0
+                ? dataShards + "+" + parityShards : "4+2";
     }
 
     record MemberView(@JsonProperty("node_id") String nodeId, String url, String state, boolean up, boolean suspect) {
