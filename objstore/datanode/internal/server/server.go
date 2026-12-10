@@ -5,10 +5,11 @@
 //
 //	PUT    /blobs        주 노드로서 저장 → 201 {"blob_id","group","size","crc32c"}
 //	                     X-Objstore-Replicas 가 있으면 그 부 노드들에 같은 id 로 복제한 뒤 응답한다
-//	                     X-Objstore-Shards 가 있으면 4+2 소거 코드로 인코딩해 그 6노드에 조각을 흩는다(spec 10.9절)
+//	                     X-Objstore-Shards 가 있으면 X-Objstore-Code(k+m, 없으면 4+2)로 인코딩해 그 k+m 노드에
+//	                     조각을 흩는다(spec 10.9·10.11절)
 //	PUT    /blobs/{id}   부 노드로서 사본 저장(X-Blob-Crc32c 와 대조). 같은 사본이 있으면 그대로 201.
 //	                     ?shard=&logical_size= 가 있으면 소거 코드 조각으로 저장
-//	GET    /blobs/{id}   조각이면 X-Objstore-Shards 로 조각을 모아(필요하면 복원해) 원래 바이트를 준다.
+//	GET    /blobs/{id}   조각이면 X-Objstore-Shards·X-Objstore-Code 로 조각을 모아(필요하면 복원해) 원래 바이트를 준다.
 //	                     X-Objstore-Raw: 1 이면 이 노드의 조각 바이트 그대로
 //	GET    /blobs        그룹의 살아 있는 blob 목록(id 순, ?group=&after=&created_before=unix밀리초&limit=)
 //	GET    /blobs/{id}   200 또는 206(Range). 없으면 404

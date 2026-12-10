@@ -19,13 +19,16 @@ import (
 )
 
 // SyncInstruction 은 배치 서비스의 재복제 지시다: Group 의 blob 을 Source(동기화된 구성원)에서 끌어와 채운다.
-// 소거 코드 그룹(Scheme "ec")이면 복사가 아니라 재구성이다: Members(조각 순서) 중 다른 조각들로 자기 조각(Shard)을 계산한다.
+// 소거 코드 그룹(Scheme "ec")이면 복사가 아니라 재구성이다: 그룹의 부호(DataShards+ParityShards, 없으면 4+2)로
+// Members(조각 순서) 중 다른 조각 k 개를 읽어 자기 조각(Shard)을 계산한다.
 type SyncInstruction struct {
-	Group   uint32   `json:"group"`
-	Source  string   `json:"source"`
-	Scheme  string   `json:"scheme,omitempty"`
-	Shard   int      `json:"shard,omitempty"`
-	Members []string `json:"members,omitempty"`
+	Group        uint32   `json:"group"`
+	Source       string   `json:"source"`
+	Scheme       string   `json:"scheme,omitempty"`
+	DataShards   int      `json:"data_shards,omitempty"`
+	ParityShards int      `json:"parity_shards,omitempty"`
+	Shard        int      `json:"shard,omitempty"`
+	Members      []string `json:"members,omitempty"`
 }
 
 func (in SyncInstruction) erasure() bool { return in.Scheme == "ec" }
@@ -125,6 +128,7 @@ func (s *Syncer) run(ctx context.Context, group uint32, j *syncJob) {
 	}
 	j.done = true
 	s.log.Info("재복제 완료", "group", group, "scheme", schemeName(j.in), "source", j.source,
+		"blobs_total", stats.copied+stats.skipped,
 		"copied", stats.copied, "skipped", stats.skipped,
 		"stored_bytes", stats.stored, "fetched_bytes", stats.fetched, // 복구 비용: 저장한 양 대비 읽어 온 양
 		"took", time.Since(started).Round(time.Millisecond).String())
@@ -132,7 +136,10 @@ func (s *Syncer) run(ctx context.Context, group uint32, j *syncJob) {
 
 func schemeName(in SyncInstruction) string {
 	if in.erasure() {
-		return "ec"
+		if in.DataShards == 0 {
+			return fmt.Sprintf("ec %d+%d", ecio.DefaultK, ecio.DefaultM)
+		}
+		return fmt.Sprintf("ec %d+%d", in.DataShards, in.ParityShards)
 	}
 	return "replica"
 }
@@ -192,15 +199,19 @@ func (s *Syncer) sameCopy(id store.BlobID, b listedBlob) bool {
 	return err == nil && ok && have.Size == b.Size && have.CRC32C == b.CRC32C
 }
 
-// rebuildShard 는 다른 조각 4개의 같은 구간을 읽어 자기 조각을 계산해 저장한다(spec 10.9절).
-// 조각 하나(S 바이트)를 위해 4S 를 읽는다 — 복제의 재복제(S 를 읽음)보다 네 배 무겁다.
+// rebuildShard 는 다른 조각 k 개의 같은 구간을 읽어 자기 조각을 계산해 저장한다(spec 10.9·10.11절).
+// 조각 하나(S 바이트)를 위해 kS 를 읽는다 — 복제의 재복제(S 를 읽음)보다 4+2 는 네 배, 8+4 는 여덟 배 무겁다.
 func (s *Syncer) rebuildShard(ctx context.Context, in SyncInstruction, id store.BlobID, b listedBlob, st *syncStats) error {
 	if b.LogicalSize == nil {
 		return fmt.Errorf("blob %s: 출처 목록에 원래 크기가 없다(소거 코드 조각이 아니다)", id)
 	}
-	codec, err := erasure.New(4, 2)
+	codec, err := ecio.CodecFor(in.DataShards, in.ParityShards)
 	if err != nil {
 		return err
+	}
+	if len(in.Members) != codec.TotalShards() || in.Shard < 0 || in.Shard >= codec.TotalShards() {
+		return fmt.Errorf("그룹 %d: 부호 %s 에 구성원 %d 개·조각 %d 가 맞지 않다", in.Group, ecio.FormatCode(codec),
+			len(in.Members), in.Shard)
 	}
 	shardSize := erasure.ShardSize(*b.LogicalSize, codec.DataShards())
 	fetch := countingFetcher(ecio.RemoteFetcher(s.client, s.token, id.String(), in.Members, -1, nil), &st.fetched)

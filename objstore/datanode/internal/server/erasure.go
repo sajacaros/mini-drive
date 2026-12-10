@@ -17,29 +17,40 @@ import (
 
 // ShardsHeader 는 소거 코드 그룹의 구성원 주소를 조각 순서로(쉼표 구분) 싣는다(spec 10.9절).
 // 주 노드에 보내는 PUT 이면 그 순서로 조각을 흩고, GET 이면 받은 노드가 조각을 모아(필요하면 복원해) 준다.
+// 그룹의 부호는 ecio.CodeHeader("k+m", 없으면 4+2)로 함께 온다(spec 10.11절).
 const ShardsHeader = "X-Objstore-Shards"
+
+// CodeHeader 는 소거 코드 그룹의 부호 "k+m" 이다.
+const CodeHeader = ecio.CodeHeader
 
 const encodeWindow = 1 << 20
 
-// erasureIO 는 소거 코드 읽기·쓰기에 쓰는 부호와 HTTP 클라이언트다.
+// erasureIO 는 소거 코드 읽기·쓰기에 쓰는 HTTP 클라이언트다. 부호는 요청마다 CodeHeader 로 받는다.
 type erasureIO struct {
-	codec  *erasure.Codec
 	client *http.Client
 }
 
 func newErasureIO() *erasureIO {
-	codec, err := erasure.New(4, 2)
-	if err != nil {
-		panic(err)
-	}
-	return &erasureIO{codec: codec, client: &http.Client{Transport: ecio.NewClusterTransport()}}
+	return &erasureIO{client: &http.Client{Transport: ecio.NewClusterTransport()}}
 }
 
-// putErasure 는 주 노드(조각 0)로서 blob 을 받아 4+2 로 인코딩해 6구성원에 흩는다.
+// requestCodec 은 요청의 부호(CodeHeader)와 조각 노드 목록(ShardsHeader, 조각 k+m 개)을 읽는다.
+func requestCodec(r *http.Request, shards string) (*erasure.Codec, []string, error) {
+	codec, err := ecio.ParseCode(r.Header.Get(CodeHeader))
+	if err != nil {
+		return nil, nil, err
+	}
+	urls, err := ecio.ParseShards(shards, codec.TotalShards())
+	if err != nil {
+		return nil, nil, fmt.Errorf("부호 %s: %w", ecio.FormatCode(codec), err)
+	}
+	return codec, urls, nil
+}
+
+// putErasure 는 주 노드(조각 0)로서 blob 을 받아 그룹의 부호(k+m)로 인코딩해 k+m 구성원에 흩는다.
 // 하나라도 실패하면 다 지우고 502 와 실패한 구성원을 알린다(복제와 같은 규칙).
 func (s *Server) putErasure(w http.ResponseWriter, r *http.Request, group uint32, header string) {
-	codec := s.ec.codec
-	urls, err := ecio.ParseShards(header, codec.TotalShards())
+	codec, urls, err := requestCodec(r, header)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -98,7 +109,7 @@ func (s *Server) putErasure(w http.ResponseWriter, r *http.Request, group uint32
 	writeCreated(w, store.BlobInfo{ID: id, Group: group, Size: length, CRC32C: spooled.CRC})
 }
 
-// encodeInto 는 받아 둔 blob 을 window 씩 읽어 데이터 조각 4개(연속 구간)와 패리티 2개를 만들어 각 writer 로 흘린다.
+// encodeInto 는 받아 둔 blob 을 window 씩 읽어 데이터 조각 k 개(연속 구간)와 패리티 m 개를 만들어 각 writer 로 흘린다.
 // blob 끝을 넘는 자리는 0 으로 채운다.
 //
 // 받는 쪽 하나가 끊겨도 나머지에는 끝까지 보낸다. 중간에 모두 끊으면, 이미 조각을 다 받은 구성원이 저장을
@@ -169,8 +180,7 @@ func (s *Server) sendShard(ctx context.Context, base string, group uint32, id st
 // getErasure 는 이 노드가 가진 조각의 blob 을 원래 바이트로 돌려준다(코디네이터). 요청 범위에 걸친 데이터 조각을
 // 차례로 읽고, 조각 주인에게 닿지 못하면 다른 조각들로 복원한다.
 func (s *Server) getErasure(w http.ResponseWriter, r *http.Request, b *store.Blob) {
-	codec := s.ec.codec
-	urls, err := ecio.ParseShards(r.Header.Get(ShardsHeader), codec.TotalShards())
+	codec, urls, err := requestCodec(r, r.Header.Get(ShardsHeader))
 	if err != nil {
 		b.Close()
 		writeError(w, http.StatusBadRequest, "소거 코드 blob 은 "+ShardsHeader+" 가 필요하다: "+err.Error())
@@ -190,7 +200,7 @@ func (s *Server) getErasure(w http.ResponseWriter, r *http.Request, b *store.Blo
 		return
 	}
 
-	// 필요한 조각을 헤더를 보내기 전에 모두 연다. 복원조차 안 되면(조각 셋 이상 손실) 여기서 503 으로 깔끔히 답해
+	// 필요한 조각을 헤더를 보내기 전에 모두 연다. 복원조차 안 되면(조각 m+1 개 이상 손실) 여기서 503 으로 깔끔히 답해
 	// API 가 다른 구성원으로 넘어가게 한다 — 200 을 보낸 뒤 끊으면 받는 쪽이 남은 바이트를 기다리며 멈춘다(E2E 에서 확인).
 	var readers []io.ReadCloser
 	hints := ecio.ParseHints(r.Header.Get(ecio.UnavailableHeader))
