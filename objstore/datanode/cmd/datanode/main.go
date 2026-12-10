@@ -261,6 +261,15 @@ func startHeartbeat(ctx context.Context, log *slog.Logger, st *store.Store, dir,
 	syncer.SetSuspectReporter(suspects)
 	reporter := cluster.NewReporter(identity, placement, token, dir, st, log, syncer)
 	go reporter.Run(ctx, interval)
+
+	// 손상 사본 수리(spec 3.5·5.4절): 읽기 검증·스크러버가 손상 표시를 적으면 바로, 아니면 주기마다 같은 그룹의 성한 사본으로 고친다
+	healEvery, err := time.ParseDuration(env("DATANODE_HEAL_INTERVAL", "1m"))
+	if err != nil || healEvery <= 0 {
+		return fmt.Errorf("DATANODE_HEAL_INTERVAL: 양의 시간이어야 한다(%q)", env("DATANODE_HEAL_INTERVAL", "1m"))
+	}
+	healer := cluster.NewHealer(st, syncer, placement, token, identity.URL, log)
+	st.SetCorruptHook(func(store.BlobID, uint32) { healer.Kick() })
+	go healer.Run(ctx, healEvery)
 	log.Info("하트비트 시작", "placement", placement, "id", identity.ID, "dc", identity.DC, "host", identity.Host)
 	return nil
 }

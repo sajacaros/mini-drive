@@ -100,3 +100,36 @@ func (s *Store) Locate(id BlobID) (path string, dataStart int64, err error) {
 	}
 	return volumePath(s.dir, vol), dataOffset(format, off), nil
 }
+
+// CorruptBlob 은 손상 표시된(아직 지워지지 않은) 사본이다 — 성한 사본으로 고칠 대상.
+type CorruptBlob struct {
+	BlobMeta
+	Group uint32
+}
+
+// CorruptBlobs 는 손상 표시된 살아 있는 사본을 표시 순서대로 limit 개 준다.
+func (s *Store) CorruptBlobs(limit int) ([]CorruptBlob, error) {
+	rows, err := s.db.Query(`SELECT blob_id, group_id, length, crc32c, created_at, `+shardSelect+` FROM blobs
+		WHERE corrupt_at IS NOT NULL AND deleted_at IS NULL ORDER BY corrupt_at, blob_id LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []CorruptBlob
+	for rows.Next() {
+		var id string
+		var c CorruptBlob
+		var created int64
+		var sc shardCols
+		if err := rows.Scan(append([]any{&id, &c.Group, &c.Size, &c.CRC32C, &created}, sc.dest()...)...); err != nil {
+			return nil, err
+		}
+		if c.ID, err = ParseBlobID(id); err != nil {
+			return nil, err
+		}
+		c.Shard = sc.shard()
+		c.CreatedAt = time.UnixMilli(created)
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
