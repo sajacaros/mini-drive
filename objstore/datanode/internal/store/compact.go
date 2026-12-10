@@ -1,7 +1,6 @@
 package store
 
 import (
-	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -21,7 +20,7 @@ type BlobMeta struct {
 // List 는 그룹 group 의, 삭제되지 않았고 createdBefore 전에 만들어진 blob 을 id 순으로 after 다음부터
 // limit 개 준다. 막 만들어진 blob(메타데이터 커밋 전일 수 있다)을 빼려고 createdBefore 를 받는다.
 func (s *Store) List(group uint32, after string, createdBefore time.Time, limit int) ([]BlobMeta, error) {
-	rows, err := s.db.Query(`SELECT blob_id, length, crc32c, created_at, shard_index, logical_size FROM blobs
+	rows, err := s.db.Query(`SELECT blob_id, length, crc32c, created_at, `+shardSelect+` FROM blobs
 		WHERE group_id = ? AND deleted_at IS NULL AND blob_id > ? AND created_at < ? ORDER BY blob_id LIMIT ?`,
 		group, after, createdBefore.UnixMilli(), limit)
 	if err != nil {
@@ -33,11 +32,11 @@ func (s *Store) List(group uint32, after string, createdBefore time.Time, limit 
 		var id string
 		var meta BlobMeta
 		var created int64
-		var shardIndex, logicalSize sql.NullInt64
-		if err := rows.Scan(&id, &meta.Size, &meta.CRC32C, &created, &shardIndex, &logicalSize); err != nil {
+		var sc shardCols
+		if err := rows.Scan(append([]any{&id, &meta.Size, &meta.CRC32C, &created}, sc.dest()...)...); err != nil {
 			return nil, err
 		}
-		meta.Shard = shardFrom(shardIndex, logicalSize)
+		meta.Shard = sc.shard()
 		if meta.ID, err = ParseBlobID(id); err != nil {
 			return nil, err
 		}

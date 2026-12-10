@@ -99,6 +99,9 @@ func (s *Store) verifyNeedle(id BlobID) (int64, bool, error) {
 	if err != nil || h.format != b.format || h.id != id || h.length != b.Size || h.group != b.Group {
 		return b.Size, false, nil
 	}
+	if h.format >= formatV3 && !sameShard(h.shard, b.Shard) {
+		return b.Size, false, nil // 헤더의 조각 정보가 매핑과 다르다
+	}
 	sum := crc32.New(crcTable)
 	n, err := io.Copy(sum, b.Range(0, b.Size))
 	if err != nil {
@@ -134,4 +137,11 @@ func throttle(started time.Time, bytes, bytesPerSecond int64) {
 	if wait := due - time.Since(started); wait > 0 {
 		time.Sleep(wait)
 	}
+}
+
+func sameShard(a, b *Shard) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
 }

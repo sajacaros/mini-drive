@@ -144,26 +144,48 @@ var migrations = []string{
 	// 5·6: 소거 코드 조각(spec 10.9절). 조각이면 조각 번호와 원래 blob 크기, 통째 blob 이면 NULL
 	`ALTER TABLE blobs ADD COLUMN shard_index INTEGER`,
 	`ALTER TABLE blobs ADD COLUMN logical_size INTEGER`,
+	// 7·8: 조각의 부호 k+m(spec 3-5절). 3-4 부터 그룹마다 부호가 달라 노드가 조각 번호만으로는 부호를 알 수 없다.
+	// 이미 있는 조각 행은 NULL(모름)로 둔다 — 3-4 이후 데이터에는 8+4 조각도 있어 4+2 로 채우면 틀린 값이 된다.
+	// 부호는 그룹(배치 서비스)이 원본이고, 노드가 읽고 재구성할 때도 요청·지시의 부호를 쓴다. 이 열은 매핑을 잃었을 때
+	// 되살릴 정보와 진단용이다.
+	`ALTER TABLE blobs ADD COLUMN data_shards INTEGER`,
+	`ALTER TABLE blobs ADD COLUMN parity_shards INTEGER`,
 }
 
-// Shard 는 소거 코드 조각의 정체다: 몇 번째 조각이고 원래 blob 이 몇 바이트인지.
+// Shard 는 소거 코드 조각의 정체다: 몇 번째 조각이고 원래 blob 이 몇 바이트인지, 그룹의 부호(k+m)가 무엇인지.
+// DataShards·ParityShards 가 0 이면 부호를 모른다(3-5 전에 쓴 조각, 부호를 싣지 않은 주 노드가 보낸 조각).
 type Shard struct {
-	Index       int
-	LogicalSize int64
+	Index        int
+	LogicalSize  int64
+	DataShards   int
+	ParityShards int
 }
 
-func shardColumns(sh *Shard) (any, any) {
+// shardSelect 는 shardFrom 이 읽는 열이다.
+const shardSelect = `shard_index, logical_size, data_shards, parity_shards`
+
+func shardColumns(sh *Shard) (index, logical, k, m any) {
 	if sh == nil {
-		return nil, nil
+		return nil, nil, nil, nil
 	}
-	return sh.Index, sh.LogicalSize
+	index, logical = sh.Index, sh.LogicalSize
+	if sh.DataShards > 0 || sh.ParityShards > 0 {
+		k, m = sh.DataShards, sh.ParityShards
+	}
+	return index, logical, k, m
 }
 
-func shardFrom(index, logical sql.NullInt64) *Shard {
-	if !index.Valid {
+// shardCols 는 shardSelect 를 Scan 할 자리다.
+type shardCols struct{ index, logical, k, m sql.NullInt64 }
+
+func (c *shardCols) dest() []any { return []any{&c.index, &c.logical, &c.k, &c.m} }
+
+func (c *shardCols) shard() *Shard {
+	if !c.index.Valid {
 		return nil
 	}
-	return &Shard{Index: int(index.Int64), LogicalSize: logical.Int64}
+	return &Shard{Index: int(c.index.Int64), LogicalSize: c.logical.Int64, DataShards: int(c.k.Int64),
+		ParityShards: int(c.m.Int64)}
 }
 
 func migrate(db *sql.DB) error {
@@ -412,6 +434,9 @@ func (s *Store) put(group uint32, id BlobID, r io.Reader, size int64, expectedCR
 	if size < 0 || size > s.opts.MaxBlob {
 		return BlobInfo{}, ErrTooLarge
 	}
+	if !validShard(shard) {
+		return BlobInfo{}, fmt.Errorf("조각 정보가 올바르지 않다: %+v", *shard)
+	}
 	sp, crc, err := s.receive(r, size)
 	if err != nil {
 		return BlobInfo{}, err
@@ -427,7 +452,7 @@ func (s *Store) put(group uint32, id BlobID, r io.Reader, size int64, expectedCR
 		return BlobInfo{}, errors.New("저장 엔진이 닫혔다")
 	}
 
-	n := needleSize(formatV2, size)
+	n := needleSize(formatCurrent, size)
 	if s.active.size > 0 && s.active.size+n > s.opts.VolumeMax {
 		if err := s.rollover(); err != nil {
 			return BlobInfo{}, err
@@ -435,7 +460,7 @@ func (s *Store) put(group uint32, id BlobID, r io.Reader, size int64, expectedCR
 	}
 	v := s.active
 	off := v.size
-	if err := s.appendNeedle(v.f, off, group, id, size, crc, sp.reader()); err != nil {
+	if err := s.appendNeedle(v.f, off, group, id, size, crc, shard, sp.reader()); err != nil {
 		v.f.Truncate(off) // 쓰다 만 꼬리를 되돌린다. 실패해도 다음 기동 때 잘린다.
 		return BlobInfo{}, err
 	}
@@ -446,10 +471,10 @@ func (s *Store) put(group uint32, id BlobID, r io.Reader, size int64, expectedCR
 		return BlobInfo{}, err
 	}
 	// 지워진 같은 id 의 행이 있으면 바꾼다(지워진 뒤 다시 복제되는 경우). 옛 needle 은 쓰레기로 남아 압축이 회수한다.
-	shardIndex, logicalSize := shardColumns(shard)
+	shardIndex, logicalSize, k, m := shardColumns(shard)
 	_, err1 := tx.Exec(`INSERT OR REPLACE INTO blobs(blob_id, group_id, format, volume_id, offset, length, crc32c, created_at,
-		shard_index, logical_size) VALUES (?,?,?,?,?,?,?,?,?,?)`,
-		id.String(), group, formatV2, v.id, off, size, crc, time.Now().UnixMilli(), shardIndex, logicalSize)
+		shard_index, logical_size, data_shards, parity_shards) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+		id.String(), group, formatCurrent, v.id, off, size, crc, time.Now().UnixMilli(), shardIndex, logicalSize, k, m)
 	_, err2 := tx.Exec(`UPDATE volumes SET size = ? WHERE volume_id = ?`, off+n, v.id)
 	if err := errors.Join(err1, err2); err != nil {
 		tx.Rollback()
@@ -468,15 +493,16 @@ func (s *Store) put(group uint32, id BlobID, r io.Reader, size int64, expectedCR
 	return BlobInfo{ID: id, Group: group, Size: size, CRC32C: crc, Shard: shard}, nil
 }
 
-func (s *Store) appendNeedle(f *os.File, off int64, group uint32, id BlobID, size int64, crc uint32, body io.Reader) error {
-	if _, err := f.WriteAt(encodeHeader(group, id, size), off); err != nil {
+func (s *Store) appendNeedle(f *os.File, off int64, group uint32, id BlobID, size int64, crc uint32, shard *Shard,
+	body io.Reader) error {
+	if _, err := f.WriteAt(encodeHeader(group, id, size, shard), off); err != nil {
 		return err
 	}
-	w := io.NewOffsetWriter(f, dataOffset(formatV2, off))
+	w := io.NewOffsetWriter(f, dataOffset(formatCurrent, off))
 	if n, err := io.CopyN(w, body, size); err != nil || n != size {
 		return fmt.Errorf("볼륨 쓰기: %d/%d 바이트, %v", n, size, err)
 	}
-	if _, err := f.WriteAt(encodeFooter(formatV2, crc, size), dataOffset(formatV2, off)+size); err != nil {
+	if _, err := f.WriteAt(encodeFooter(formatCurrent, crc, size), dataOffset(formatCurrent, off)+size); err != nil {
 		return err
 	}
 	return f.Sync()
@@ -533,10 +559,11 @@ func (s *Store) Get(id BlobID) (*Blob, error) {
 		var off, length int64
 		var crc, group uint32
 		var format int
-		var corruptAt, shardIndex, logicalSize sql.NullInt64
-		err := s.db.QueryRow(`SELECT volume_id, offset, length, crc32c, group_id, format, corrupt_at, shard_index, logical_size
+		var corruptAt sql.NullInt64
+		var sc shardCols
+		err := s.db.QueryRow(`SELECT volume_id, offset, length, crc32c, group_id, format, corrupt_at, `+shardSelect+`
 			FROM blobs WHERE blob_id = ? AND deleted_at IS NULL`,
-			id.String()).Scan(&vol, &off, &length, &crc, &group, &format, &corruptAt, &shardIndex, &logicalSize)
+			id.String()).Scan(append([]any{&vol, &off, &length, &crc, &group, &format, &corruptAt}, sc.dest()...)...)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -553,7 +580,7 @@ func (s *Store) Get(id BlobID) (*Blob, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &Blob{ID: id, Group: group, Shard: shardFrom(shardIndex, logicalSize), format: format, Size: length, CRC32C: crc, volume: h,
+		return &Blob{ID: id, Group: group, Shard: sc.shard(), format: format, Size: length, CRC32C: crc, volume: h,
 			start: dataOffset(format, off), store: s}, nil
 	}
 	return nil, fmt.Errorf("blob %s: 볼륨이 연달아 은퇴해 읽을 수 없다", id)
@@ -592,14 +619,14 @@ func (c *crcReader) Read(p []byte) (int, error) {
 // Lookup 은 살아 있고 손상되지 않은 사본이 있는지와 그 크기·CRC·조각 정체를 본다(재복제가 이미 가진 blob 을 건너뛸 때).
 func (s *Store) Lookup(id BlobID) (BlobMeta, bool, error) {
 	meta := BlobMeta{ID: id}
-	var index, logical sql.NullInt64
-	err := s.db.QueryRow(`SELECT length, crc32c, shard_index, logical_size FROM blobs
+	var sc shardCols
+	err := s.db.QueryRow(`SELECT length, crc32c, `+shardSelect+` FROM blobs
 		WHERE blob_id = ? AND deleted_at IS NULL AND corrupt_at IS NULL`,
-		id.String()).Scan(&meta.Size, &meta.CRC32C, &index, &logical)
+		id.String()).Scan(append([]any{&meta.Size, &meta.CRC32C}, sc.dest()...)...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return meta, false, nil
 	}
-	meta.Shard = shardFrom(index, logical)
+	meta.Shard = sc.shard()
 	return meta, err == nil, err
 }
 

@@ -63,7 +63,7 @@ func main() {
 		rep, err = store.RebuildIndex(dir)
 		if err == nil {
 			log.Info("매핑 재구성 완료", "volumes", rep.Volumes, "blobs", rep.Blobs,
-				"corrupt", rep.Corrupt, "tail_bytes", rep.TailBytes, "deletes_lost", rep.DeletesLost)
+				"shards", rep.Shards, "corrupt", rep.Corrupt, "tail_bytes", rep.TailBytes, "deletes_lost", rep.DeletesLost)
 		}
 	default:
 		err = fmt.Errorf("알 수 없는 명령 %q (serve | rebuild-index | healthcheck)", cmd)

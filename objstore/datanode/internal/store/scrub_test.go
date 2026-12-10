@@ -38,9 +38,10 @@ func TestScrubCleanStore(t *testing.T) {
 
 func TestScrubFindsCorruptionAndRefusesToServeIt(t *testing.T) {
 	cases := map[string]func(off, length int64) int64{
-		"데이터":        func(off, length int64) int64 { return off + headerSize(formatV2) + length/2 },
+		"데이터":        func(off, length int64) int64 { return off + headerSize(formatCurrent) + length/2 },
 		"헤더 blob id": func(off, length int64) int64 { return off + 6 },
-		"CRC":        func(off, length int64) int64 { return off + headerSize(formatV2) + length },
+		"CRC":        func(off, length int64) int64 { return off + headerSize(formatCurrent) + length },
+		"헤더 조각 표시":   func(off, length int64) int64 { return off + 32 }, // v3 flags 바이트(통째 blob 0 → 0xff)
 	}
 	for name, where := range cases {
 		t.Run(name, func(t *testing.T) {

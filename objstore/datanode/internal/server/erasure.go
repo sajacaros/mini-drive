@@ -75,7 +75,8 @@ func (s *Server) putErasure(w http.ResponseWriter, r *http.Request, group uint32
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			shard := &store.Shard{Index: i, LogicalSize: length}
+			shard := &store.Shard{Index: i, LogicalSize: length, DataShards: codec.DataShards(),
+				ParityShards: codec.ParityShards()}
 			if i == 0 {
 				_, errs[i] = s.store.PutWithID(group, id, pr, shardSize, nil, shard)
 			} else {
@@ -153,8 +154,8 @@ func encodeInto(codec *erasure.Codec, src io.ReaderAt, length, shardSize int64, 
 
 func (s *Server) sendShard(ctx context.Context, base string, group uint32, id store.BlobID, shard *store.Shard,
 	size int64, body io.Reader) error {
-	url := fmt.Sprintf("%s/blobs/%s?group=%d&shard=%d&logical_size=%d", strings.TrimRight(base, "/"), id, group,
-		shard.Index, shard.LogicalSize)
+	url := fmt.Sprintf("%s/blobs/%s?group=%d&shard=%d&logical_size=%d&k=%d&m=%d", strings.TrimRight(base, "/"), id,
+		group, shard.Index, shard.LogicalSize, shard.DataShards, shard.ParityShards)
 	if size == 0 {
 		// 길이 0 에 본문이 nil 이 아니면 net/http 는 길이를 모르는 것으로 보고 chunked 로 보낸다(데이터 노드는 411)
 		body = http.NoBody
@@ -271,7 +272,8 @@ func (r readCloser) Close() error {
 	return nil
 }
 
-// parseShard 는 조각 사본 PUT 의 ?shard=&logical_size= 를 읽는다. 없으면 통째 blob(nil).
+// parseShard 는 조각 사본 PUT 의 ?shard=&logical_size=&k=&m= 를 읽는다. 없으면 통째 blob(nil).
+// k·m(부호)은 3-5 부터 싣는다. 없으면 0(모름) — 부호를 싣지 않는 옛 주 노드와도 섞여 돌 수 있게.
 func parseShard(r *http.Request) (*store.Shard, error) {
 	q := r.URL.Query()
 	if q.Get("shard") == "" {
@@ -282,5 +284,17 @@ func parseShard(r *http.Request) (*store.Shard, error) {
 	if err1 != nil || err2 != nil || index < 0 || logical < 0 {
 		return nil, fmt.Errorf("shard·logical_size 가 올바르지 않다")
 	}
-	return &store.Shard{Index: index, LogicalSize: logical}, nil
+	sh := &store.Shard{Index: index, LogicalSize: logical}
+	if q.Get("k") != "" || q.Get("m") != "" {
+		k, err1 := strconv.Atoi(q.Get("k"))
+		m, err2 := strconv.Atoi(q.Get("m"))
+		if err1 != nil || err2 != nil || k < 0 || m < 0 || k+m > 255 || (k == 0) != (m == 0) || (k > 0 && index >= k+m) {
+			return nil, fmt.Errorf("k·m 이 올바르지 않다")
+		}
+		sh.DataShards, sh.ParityShards = k, m
+	}
+	if index > 255 {
+		return nil, fmt.Errorf("shard 가 너무 크다")
+	}
+	return sh, nil
 }
