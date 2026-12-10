@@ -154,6 +154,10 @@ type listedBlob struct {
 type syncStats struct {
 	copied, skipped int
 	stored, fetched int64
+	// unreachable 는 이번 재구성에서 닿지 못한 조각 자리다. 다음 blob 부터는 마지막에(한꺼번에) 시도한다 —
+	// 함께 내려간 구성원에 blob 마다 연결 제한(2초)을 기다리지 않게(E2E: 4+2 에서 구성원 둘이 내려간 채 재구성하면
+	// blob 20개에 30초).
+	unreachable ecio.Hints
 }
 
 func (s *Syncer) pull(ctx context.Context, in SyncInstruction) (syncStats, error) {
@@ -224,8 +228,12 @@ func (s *Syncer) rebuildShard(ctx context.Context, in SyncInstruction, id store.
 			len(in.Members), in.Shard)
 	}
 	shardSize := erasure.ShardSize(*b.LogicalSize, codec.DataShards())
-	fetch := countingFetcher(ecio.RemoteFetcher(s.client, s.token, id.String(), in.Members, -1, nil), &st.fetched)
-	rc, err := ecio.Reconstruct(ctx, codec, fetch, nil, in.Shard, 0, shardSize)
+	if st.unreachable == nil {
+		st.unreachable = ecio.Hints{}
+	}
+	fetch := countingFetcher(ecio.RemoteFetcher(s.client, s.token, id.String(), in.Members, -1, nil), &st.fetched,
+		st.unreachable)
+	rc, err := ecio.Reconstruct(ctx, codec, fetch, st.unreachable, in.Shard, 0, shardSize)
 	if err != nil {
 		return fmt.Errorf("blob %s 조각 %d 재구성: %w", id, in.Shard, err)
 	}
@@ -238,13 +246,18 @@ func (s *Syncer) rebuildShard(ctx context.Context, in SyncInstruction, id store.
 	return nil
 }
 
-// countingFetcher 는 읽어 온 바이트를 센다(복구 비용 측정).
-func countingFetcher(f ecio.Fetcher, total *int64) ecio.Fetcher {
+// countingFetcher 는 읽어 온 바이트를 세고(복구 비용 측정) 닿지 못한 조각 자리를 적는다. 한꺼번에 불릴 수 있다.
+func countingFetcher(f ecio.Fetcher, total *int64, unreachable ecio.Hints) ecio.Fetcher {
+	var mu sync.Mutex
 	return func(ctx context.Context, shard int, start, end int64) (io.ReadCloser, error) {
 		rc, err := f(ctx, shard, start, end)
+		mu.Lock()
+		defer mu.Unlock()
 		if err != nil {
+			unreachable[shard] = true
 			return nil, err
 		}
+		delete(unreachable, shard)
 		*total += end - start
 		return rc, nil
 	}

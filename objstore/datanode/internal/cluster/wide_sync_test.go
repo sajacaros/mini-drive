@@ -8,8 +8,10 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sajacaros/mini-drive/objstore/datanode/internal/server"
 	"github.com/sajacaros/mini-drive/objstore/datanode/internal/store"
@@ -174,5 +176,39 @@ func TestReturningMemberInAnotherPositionRebuildsThatShard(t *testing.T) {
 	got, _ := io.ReadAll(res.Body)
 	if res.StatusCode != 200 || !bytes.Equal(got, data) {
 		t.Fatalf("읽기 %d 같음=%v", res.StatusCode, bytes.Equal(got, data))
+	}
+}
+
+// 재구성 중 함께 내려간 구성원은 blob 마다 기다리지 않는다 — 한 번 닿지 못한 자리는 다음 blob 부터 마지막에 시도한다.
+func TestRebuildRemembersUnreachableMembers(t *testing.T) {
+	nodes := make([]ecNode, 6)
+	for i := range nodes {
+		nodes[i] = startECNode(t)
+	}
+	const blobs = 10
+	for i := 0; i < blobs; i++ {
+		data := make([]byte, 4096)
+		rand.Read(data)
+		ecRequestCode(t, "PUT", nodes[0].srv.URL+"/blobs?group=8", data, urlsOf(nodes), "4+2").Body.Close()
+	}
+	// 조각 0 자리는 대체 중, 조각 1 자리는 함께 내려가 닿는 데 오래 걸린다(멈춘 컨테이너의 연결 제한)
+	const stall = 200 * time.Millisecond
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(stall)
+		http.Error(w, "down", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(slow.Close)
+	replacement := startECNode(t)
+	members := urlsOf(nodes)
+	members[0], members[1] = replacement.srv.URL, slow.URL
+	sy := NewSyncer(replacement.store, "secret", slog.New(slog.DiscardHandler))
+	began := time.Now()
+	st, err := sy.pull(context.Background(), SyncInstruction{Group: 8, Source: nodes[2].srv.URL, Scheme: "ec",
+		DataShards: 4, ParityShards: 2, Shard: 0, Members: members})
+	if err != nil || st.copied != blobs {
+		t.Fatalf("%+v %v", st, err)
+	}
+	if took := time.Since(began); took > 3*stall {
+		t.Fatalf("내려간 구성원을 blob 마다 기다렸다(%v)", took)
 	}
 }
