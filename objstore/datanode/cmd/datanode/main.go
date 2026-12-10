@@ -14,6 +14,7 @@
 //	DATANODE_SCRUB_INTERVAL        스크럽 주기(기본 24h, 0 이면 끔)
 //	DATANODE_SCRUB_RATE_MB         스크럽 읽기 속도 상한(MiB/s, 기본 50)
 //	DATANODE_PLACEMENT_URL         배치 서비스 주소. 비면 하트비트를 보내지 않는다(단일 노드)
+//	                               닿지 못한 다른 노드도 여기 /suspect 로 알린다(spec 13절, 같은 대상은 5초에 한 번)
 //	DATANODE_ID / DATANODE_ZONE    배치 서비스에 알리는 노드 id(재기동해도 같아야 한다)·장애 도메인
 //	DATANODE_PUBLIC_URL            다른 노드·API 가 이 노드에 닿는 주소
 //	DATANODE_TOKEN       클러스터 공유 토큰(API·다른 노드·배치 서비스). 비어 있으면 기동하지 않는다
@@ -35,6 +36,7 @@ import (
 	"github.com/sajacaros/mini-drive/objstore/datanode/internal/cluster"
 	"github.com/sajacaros/mini-drive/objstore/datanode/internal/server"
 	"github.com/sajacaros/mini-drive/objstore/datanode/internal/store"
+	"github.com/sajacaros/mini-drive/objstore/datanode/internal/suspect"
 )
 
 func env(key, def string) string {
@@ -112,9 +114,14 @@ func serve(log *slog.Logger, dir string) error {
 		log.Warn("쓰다 만 볼륨 꼬리를 잘라 냈다", "volume", vol, "bytes", n)
 	}
 
+	// 닿지 못한 노드를 배치 서비스에 알린다(spec 13절). 배치 서비스가 없으면(단일 노드) nil — 알리지 않는다
+	var reporter *suspect.Reporter
+	if placement := os.Getenv("DATANODE_PLACEMENT_URL"); placement != "" {
+		reporter = suspect.New(os.Getenv("DATANODE_ID"), placement, token, log)
+	}
 	srv := &http.Server{
 		Addr:              env("DATANODE_ADDR", ":8080"),
-		Handler:           server.New(st, token, log),
+		Handler:           server.New(st, token, log, server.WithSuspectReporter(reporter)),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -125,7 +132,7 @@ func serve(log *slog.Logger, dir string) error {
 	if err := startScrubbing(ctx, log, st); err != nil {
 		return err
 	}
-	if err := startHeartbeat(ctx, log, st, dir, token); err != nil {
+	if err := startHeartbeat(ctx, log, st, dir, token, reporter); err != nil {
 		return err
 	}
 	errc := make(chan error, 1)
@@ -232,7 +239,8 @@ func startScrubbing(ctx context.Context, log *slog.Logger, st *store.Store) erro
 }
 
 // startHeartbeat 는 배치 서비스에 하트비트를 보낸다(spec/objstore-design.md 10.4절).
-func startHeartbeat(ctx context.Context, log *slog.Logger, st *store.Store, dir, token string) error {
+func startHeartbeat(ctx context.Context, log *slog.Logger, st *store.Store, dir, token string,
+	suspects *suspect.Reporter) error {
 	placement := os.Getenv("DATANODE_PLACEMENT_URL")
 	if placement == "" {
 		log.Info("배치 서비스 없음 — 단일 노드로 동작")
@@ -247,7 +255,9 @@ func startHeartbeat(ctx context.Context, log *slog.Logger, st *store.Store, dir,
 	if err != nil {
 		return fmt.Errorf("DATANODE_HEARTBEAT_INTERVAL: %w", err)
 	}
-	reporter := cluster.NewReporter(identity, placement, token, dir, st, log, cluster.NewSyncer(st, token, log))
+	syncer := cluster.NewSyncer(st, token, log)
+	syncer.SetSuspectReporter(suspects)
+	reporter := cluster.NewReporter(identity, placement, token, dir, st, log, syncer)
 	go reporter.Run(ctx, interval)
 	log.Info("하트비트 시작", "placement", placement, "id", identity.ID, "zone", identity.Zone)
 	return nil

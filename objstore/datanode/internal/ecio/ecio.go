@@ -177,6 +177,9 @@ func RemoteFetcher(client *http.Client, token, blobID string, urls []string, sel
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end-1))
 		res, err := client.Do(req)
 		if err != nil {
+			if ctx.Err() == nil { // 부른 쪽이 그만둔 것이 아니라 노드에 닿지 못했다
+				return nil, &UnreachableError{URL: urls[shard], Err: err}
+			}
 			return nil, err
 		}
 		if res.StatusCode != http.StatusPartialContent && res.StatusCode != http.StatusOK {
@@ -189,6 +192,27 @@ func RemoteFetcher(client *http.Client, token, blobID string, urls []string, sel
 		}
 		return res.Body, nil
 	}
+}
+
+// UnreachableError 는 노드에 닿지 못했다는 오류다(연결·이름 풀이 실패, 응답 헤더 전에 끊김). 노드가 HTTP 로 실패를
+// 답한 경우(404·503·다른 자리 조각)는 아니다 — 그 노드는 살아 있다. 이것만 배치 서비스에 의심으로 알린다(spec 13절).
+type UnreachableError struct {
+	URL string
+	Err error
+}
+
+func (e *UnreachableError) Error() string {
+	return fmt.Sprintf("%s 에 닿지 못했다: %v", e.URL, e.Err)
+}
+func (e *UnreachableError) Unwrap() error { return e.Err }
+
+// UnreachableURL 은 err 가 노드에 닿지 못한 것이면 그 주소를 준다.
+func UnreachableURL(err error) (string, bool) {
+	var u *UnreachableError
+	if errors.As(err, &u) {
+		return u.URL, true
+	}
+	return "", false
 }
 
 // ParseShards 는 쉼표로 구분한 노드 주소 목록(조각 순서)을 읽는다.

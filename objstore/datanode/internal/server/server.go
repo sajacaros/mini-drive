@@ -35,6 +35,7 @@ import (
 
 	"github.com/sajacaros/mini-drive/objstore/datanode/internal/ecio"
 	"github.com/sajacaros/mini-drive/objstore/datanode/internal/store"
+	"github.com/sajacaros/mini-drive/objstore/datanode/internal/suspect"
 )
 
 const TokenHeader = "X-Objstore-Token"
@@ -45,11 +46,21 @@ type Server struct {
 	log        *slog.Logger
 	replicator *Replicator
 	ec         *erasureIO
+	suspect    *suspect.Reporter // 닿지 못한 조각 노드를 배치 서비스에 알린다(spec 13절). nil 이면 알리지 않는다
 }
 
+// Option 은 New 의 선택 설정이다.
+type Option func(*Server)
+
+// WithSuspectReporter 는 코디네이터로서 닿지 못한 조각 노드를 배치 서비스에 알리게 한다.
+func WithSuspectReporter(r *suspect.Reporter) Option { return func(s *Server) { s.suspect = r } }
+
 // New 는 핸들러를 만든다. token 이 비어 있으면 인증을 하지 않는다(테스트용).
-func New(st *store.Store, token string, log *slog.Logger) http.Handler {
+func New(st *store.Store, token string, log *slog.Logger, opts ...Option) http.Handler {
 	s := &Server{store: st, token: token, log: log, replicator: NewReplicator(token), ec: newErasureIO()}
+	for _, o := range opts {
+		o(s)
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", s.health)
 	mux.HandleFunc("PUT /blobs", s.auth(s.put))

@@ -20,6 +20,10 @@ import (
 // 그룹의 부호는 ecio.CodeHeader("k+m", 없으면 4+2)로 함께 온다(spec 10.11절).
 const ShardsHeader = "X-Objstore-Shards"
 
+// UnreachableHeader 는 코디네이터가 조각을 모으며 닿지 못한 노드 주소(쉼표 구분)다. 복원해 200 을 줄 때도 싣는다 —
+// API 는 이것을 보고 클러스터 맵을 새로 받아, 다음 요청부터 그 조각을 닿지 않는 조각으로 힌트한다(spec 13절).
+const UnreachableHeader = "X-Objstore-Unreachable"
+
 // CodeHeader 는 소거 코드 그룹의 부호 "k+m" 이다.
 const CodeHeader = ecio.CodeHeader
 
@@ -205,8 +209,10 @@ func (s *Server) getErasure(w http.ResponseWriter, r *http.Request, b *store.Blo
 	// API 가 다른 구성원으로 넘어가게 한다 — 200 을 보낸 뒤 끊으면 받는 쪽이 남은 바이트를 기다리며 멈춘다(E2E 에서 확인).
 	var readers []io.ReadCloser
 	hints := ecio.ParseHints(r.Header.Get(ecio.UnavailableHeader))
+	var unreachable unreachableSet
 	if r.Method != http.MethodHead {
-		fetch := ecio.RemoteFetcher(s.ec.client, s.token, id.String(), urls, self, s.localShard(id))
+		fetch := s.reportingFetcher(ecio.RemoteFetcher(s.ec.client, s.token, id.String(), urls, self, s.localShard(id)),
+			&unreachable)
 		for i := 0; i < codec.DataShards(); i++ {
 			lo := int64(i) * shardSize
 			hi := min(lo+shardSize, length)
@@ -219,6 +225,7 @@ func (s *Server) getErasure(w http.ResponseWriter, r *http.Request, b *store.Blo
 				for _, opened := range readers {
 					opened.Close()
 				}
+				unreachable.setHeader(h)
 				s.log.Error("소거 코드 읽기 실패", "blob", id.String(), "shard", i, "err", err)
 				writeError(w, http.StatusServiceUnavailable, "조각을 모을 수 없다: "+err.Error())
 				return
@@ -227,6 +234,7 @@ func (s *Server) getErasure(w http.ResponseWriter, r *http.Request, b *store.Blo
 		}
 	}
 
+	unreachable.setHeader(h)
 	h.Set("Content-Length", strconv.FormatInt(end-start, 10))
 	status := http.StatusOK
 	if partial {
@@ -244,6 +252,44 @@ func (s *Server) getErasure(w http.ResponseWriter, r *http.Request, b *store.Blo
 			s.log.Error("소거 코드 읽기 중 끊김", "blob", id.String(), "err", err)
 			panic(http.ErrAbortHandler) // 헤더가 나갔다 — 연결을 끊어 잘린 응답임을 알린다
 		}
+	}
+}
+
+// unreachableSet 은 한 요청에서 닿지 못한 노드 주소다. 복원의 힌트 조각은 한꺼번에 열리므로 잠근다.
+type unreachableSet struct {
+	mu   sync.Mutex
+	urls []string
+}
+
+func (u *unreachableSet) add(url string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	for _, have := range u.urls {
+		if have == url {
+			return
+		}
+	}
+	u.urls = append(u.urls, url)
+}
+
+func (u *unreachableSet) setHeader(h http.Header) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if len(u.urls) > 0 {
+		h.Set(UnreachableHeader, strings.Join(u.urls, ","))
+	}
+}
+
+// reportingFetcher 는 조각 노드에 닿지 못하면 그 주소를 적고 배치 서비스에 알린다(비동기). 복원에 성공해도 알린다 —
+// 이 요청은 버텼지만 다음 요청들이 같은 노드에 연결 제한을 기다리지 않게 하려는 것이다.
+func (s *Server) reportingFetcher(f ecio.Fetcher, set *unreachableSet) ecio.Fetcher {
+	return func(ctx context.Context, shard int, start, end int64) (io.ReadCloser, error) {
+		rc, err := f(ctx, shard, start, end)
+		if url, ok := ecio.UnreachableURL(err); ok {
+			set.add(url)
+			s.suspect.Report(url, fmt.Sprintf("조각 %d 읽기", shard))
+		}
+		return rc, err
 	}
 }
 
