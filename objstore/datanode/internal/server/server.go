@@ -246,6 +246,9 @@ func (s *Server) get(w http.ResponseWriter, r *http.Request) {
 	h.Set("Content-Type", "application/octet-stream")
 	h.Set("Accept-Ranges", "bytes")
 	h.Set("X-Blob-Crc32c", strconv.FormatUint(uint64(b.CRC32C), 10))
+	if b.Shard != nil {
+		h.Set(ecio.ShardIndexHeader, strconv.Itoa(b.Shard.Index))
+	}
 
 	start, end, partial, err := parseRange(r.Header.Get("Range"), b.Size)
 	if err != nil {
@@ -304,7 +307,9 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 	if err != nil || limit <= 0 || limit > 1000 {
 		limit = 1000
 	}
-	createdBefore := time.Now()
+	// 기본은 "지금까지 만든 모두". 생성 시각은 밀리초라 지금과 같은 밀리초에 만든 blob 도 넣으려고 1ms 뒤로 둔다
+	// (안 그러면 방금 쓴 blob 이 빠진다 — TestListCompactStats 가 절반쯤 실패했다)
+	createdBefore := time.Now().Add(time.Millisecond)
 	if v := q.Get("created_before"); v != "" {
 		ms, err := strconv.ParseInt(v, 10, 64)
 		if err != nil {
