@@ -64,7 +64,7 @@ x-datanode-env: &datanode-env
   DATANODE_SCRUB_INTERVAL: ${DATANODE_SCRUB_INTERVAL:-24h}
   DATANODE_SCRUB_RATE_MB: ${DATANODE_SCRUB_RATE_MB:-50}
 
-# 데이터 노드의 공통 정의(spec/objstore-design.md 2.4절). 노드마다 id·zone·주소·볼륨만 다르다.
+# 데이터 노드의 공통 정의(spec/objstore-design.md 2.4절). 노드마다 id·DC·주소·볼륨만 다르다(호스트는 기본값 = 노드 id).
 # 병합(<<)은 얕아서 environment 는 노드마다 *datanode-env 를 다시 병합한다.
 x-datanode: &datanode
   build: ./objstore/datanode
@@ -211,11 +211,15 @@ services:
     networks:
       - minidrive
 
-  # ── 데이터 노드 14개(zone a~n)와 배치 서비스 (spec/objstore-design.md 6절) ──
-  # 그룹: 3중 복제 4개 + 소거 코드 4+2(노드 6개) 1개 + 8+4(노드 12개) 1개, 구성원은 모두 서로 다른 zone.
-  # 14개인 건 가장 넓은 8+4 그룹 밖에도 노드가 둘 남아, 구성원 하나를 잃으면 다른 zone 의 노드가 대체해
-  # 조각을 재구성할 수 있게 하려는 것이다(spec 6.2절). 복제 그룹은 노드마다 다른 묶음이라 노드 하나가 죽어도
-  # 그 노드가 없는 그룹으로 계속 쓴다.
+  # ── 데이터 노드 15개(DC 3개 × 호스트 5개)와 배치 서비스 (spec/objstore-design.md 6절) ──
+  # 가상 클러스터 맵(교재 그림 9: Root → DC → Host → Partition): dn1~5 = dc1, dn6~10 = dc2, dn11~15 = dc3.
+  # 컨테이너 하나 = 데이터 노드 하나 = 호스트 하나, Partition = 노드 안의 볼륨 파일(배치는 이 층을 보지 않는다).
+  # 그룹: 3중 복제 4개 + 소거 코드 4+2 1개 + 8+4 1개. 구성원은 호스트가 모두 다르고 한 DC 에 DC 상한
+  # (소거 코드 m, 복제 2) 넘게 들지 않는다 → 복제 1/1/1, 4+2 2/2/2, 8+4 4/4/4 로 퍼져 DC 하나를 통째 잃어도 읽힌다.
+  # 15개인 건 가장 넓은 8+4 그룹(DC 마다 4개) 밖에도 DC 마다 호스트가 하나씩 남아, 호스트 하나를 잃으면 같은 DC 의
+  # 예비 호스트가 대체해 조각을 재구성할 수 있게 하려는 것이다(spec 6.5절). DC 가 통째 내려가면 소거 코드 그룹은
+  # 대체하지 않고(다른 DC 는 상한이라) 읽기만 된다.
+  # DC 를 연속 번호로 묶은 건 "dc1 을 멈춘다 = dn1~5 를 멈춘다"로 실험·운영이 읽기 쉬워서다(배치는 번호를 보지 않는다).
   # 한 호스트의 한 디스크라 실제 장애 도메인 분리는 아니다 — 구조와 동작을 배우는 구성이다.
   objstore-placement:
     build: ./objstore/placement
@@ -264,7 +268,7 @@ services:
     environment:
       <<: *datanode-env
       DATANODE_ID: dn1
-      DATANODE_ZONE: a
+      DATANODE_DC: dc1
       DATANODE_PUBLIC_URL: http://objstore-datanode-1:8080
     volumes: [objstore_data:/data]
 
@@ -273,7 +277,7 @@ services:
     environment:
       <<: *datanode-env
       DATANODE_ID: dn2
-      DATANODE_ZONE: b
+      DATANODE_DC: dc1
       DATANODE_PUBLIC_URL: http://objstore-datanode-2:8080
     volumes: [objstore_data_2:/data]
 
@@ -282,7 +286,7 @@ services:
     environment:
       <<: *datanode-env
       DATANODE_ID: dn3
-      DATANODE_ZONE: c
+      DATANODE_DC: dc1
       DATANODE_PUBLIC_URL: http://objstore-datanode-3:8080
     volumes: [objstore_data_3:/data]
 
@@ -291,7 +295,7 @@ services:
     environment:
       <<: *datanode-env
       DATANODE_ID: dn4
-      DATANODE_ZONE: d
+      DATANODE_DC: dc1
       DATANODE_PUBLIC_URL: http://objstore-datanode-4:8080
     volumes: [objstore_data_4:/data]
 
@@ -300,7 +304,7 @@ services:
     environment:
       <<: *datanode-env
       DATANODE_ID: dn5
-      DATANODE_ZONE: e
+      DATANODE_DC: dc1
       DATANODE_PUBLIC_URL: http://objstore-datanode-5:8080
     volumes: [objstore_data_5:/data]
 
@@ -309,7 +313,7 @@ services:
     environment:
       <<: *datanode-env
       DATANODE_ID: dn6
-      DATANODE_ZONE: f
+      DATANODE_DC: dc2
       DATANODE_PUBLIC_URL: http://objstore-datanode-6:8080
     volumes: [objstore_data_6:/data]
 
@@ -318,7 +322,7 @@ services:
     environment:
       <<: *datanode-env
       DATANODE_ID: dn7
-      DATANODE_ZONE: g
+      DATANODE_DC: dc2
       DATANODE_PUBLIC_URL: http://objstore-datanode-7:8080
     volumes: [objstore_data_7:/data]
 
@@ -327,7 +331,7 @@ services:
     environment:
       <<: *datanode-env
       DATANODE_ID: dn8
-      DATANODE_ZONE: h
+      DATANODE_DC: dc2
       DATANODE_PUBLIC_URL: http://objstore-datanode-8:8080
     volumes: [objstore_data_8:/data]
 
@@ -336,7 +340,7 @@ services:
     environment:
       <<: *datanode-env
       DATANODE_ID: dn9
-      DATANODE_ZONE: i
+      DATANODE_DC: dc2
       DATANODE_PUBLIC_URL: http://objstore-datanode-9:8080
     volumes: [objstore_data_9:/data]
 
@@ -345,7 +349,7 @@ services:
     environment:
       <<: *datanode-env
       DATANODE_ID: dn10
-      DATANODE_ZONE: j
+      DATANODE_DC: dc2
       DATANODE_PUBLIC_URL: http://objstore-datanode-10:8080
     volumes: [objstore_data_10:/data]
 
@@ -354,7 +358,7 @@ services:
     environment:
       <<: *datanode-env
       DATANODE_ID: dn11
-      DATANODE_ZONE: k
+      DATANODE_DC: dc3
       DATANODE_PUBLIC_URL: http://objstore-datanode-11:8080
     volumes: [objstore_data_11:/data]
 
@@ -363,7 +367,7 @@ services:
     environment:
       <<: *datanode-env
       DATANODE_ID: dn12
-      DATANODE_ZONE: l
+      DATANODE_DC: dc3
       DATANODE_PUBLIC_URL: http://objstore-datanode-12:8080
     volumes: [objstore_data_12:/data]
 
@@ -372,7 +376,7 @@ services:
     environment:
       <<: *datanode-env
       DATANODE_ID: dn13
-      DATANODE_ZONE: m
+      DATANODE_DC: dc3
       DATANODE_PUBLIC_URL: http://objstore-datanode-13:8080
     volumes: [objstore_data_13:/data]
 
@@ -381,9 +385,18 @@ services:
     environment:
       <<: *datanode-env
       DATANODE_ID: dn14
-      DATANODE_ZONE: n
+      DATANODE_DC: dc3
       DATANODE_PUBLIC_URL: http://objstore-datanode-14:8080
     volumes: [objstore_data_14:/data]
+
+  objstore-datanode-15:
+    <<: *datanode
+    environment:
+      <<: *datanode-env
+      DATANODE_ID: dn15
+      DATANODE_DC: dc3
+      DATANODE_PUBLIC_URL: http://objstore-datanode-15:8080
+    volumes: [objstore_data_15:/data]
 
   objectStorage:
     build: ./objstore/api
@@ -486,6 +499,7 @@ volumes:
   objstore_data_12:
   objstore_data_13:
   objstore_data_14:
+  objstore_data_15:
   objstore_placement:
   pg_data:
   redis_data:
