@@ -46,8 +46,8 @@ func readAll(t *testing.T, s *Store, id BlobID) []byte {
 
 func TestNeedleSizeAligned(t *testing.T) {
 	for _, n := range []int64{0, 1, 3, 4, 5, 8, 1000, 1 << 20} {
-		got := needleSize(formatV2, n)
-		if got%needleAlign != 0 || got < headerSize(formatV2)+n+needleFooterSize || got >= headerSize(formatV2)+n+needleFooterSize+needleAlign {
+		got := needleSize(formatCurrent, n)
+		if got%needleAlign != 0 || got < headerSize(formatCurrent)+n+needleFooterSize || got >= headerSize(formatCurrent)+n+needleFooterSize+needleAlign {
 			t.Errorf("needleSize(%d)=%d", n, got)
 		}
 	}
@@ -221,7 +221,7 @@ func TestChecksumDetectsCorruption(t *testing.T) {
 	info, _ := s.Put(1, bytes.NewReader(data), 1000)
 
 	f, _ := os.OpenFile(volumePath(dir, 1), os.O_WRONLY, 0)
-	f.WriteAt([]byte{data[500] ^ 0xff}, headerSize(formatV2)+500)
+	f.WriteAt([]byte{data[500] ^ 0xff}, headerSize(formatCurrent)+500)
 	f.Close()
 
 	b, _ := s.Get(info.ID)

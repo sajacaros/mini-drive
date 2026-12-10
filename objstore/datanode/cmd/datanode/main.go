@@ -63,7 +63,7 @@ func main() {
 		rep, err = store.RebuildIndex(dir)
 		if err == nil {
 			log.Info("매핑 재구성 완료", "volumes", rep.Volumes, "blobs", rep.Blobs,
-				"corrupt", rep.Corrupt, "tail_bytes", rep.TailBytes, "deletes_lost", rep.DeletesLost)
+				"shards", rep.Shards, "corrupt", rep.Corrupt, "tail_bytes", rep.TailBytes, "deletes_lost", rep.DeletesLost)
 		}
 	default:
 		err = fmt.Errorf("알 수 없는 명령 %q (serve | rebuild-index | healthcheck)", cmd)
@@ -87,13 +87,29 @@ func serve(log *slog.Logger, dir string) error {
 		}
 		opts.VolumeMax = n
 	}
+	// 동시 쓰기 볼륨 수(spec 3-5절). 비우면 max(1, ⌈log2 GOMAXPROCS⌉).
+	if v := os.Getenv("DATANODE_WRITE_VOLUMES"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			return fmt.Errorf("DATANODE_WRITE_VOLUMES: 1 이상의 정수여야 한다(%q)", v)
+		}
+		opts.WriteVolumes = n
+	}
+	// 남은 공간이 이보다 적은 쓰기 볼륨은 자리가 필요할 때 봉인한다(바이트, 기본 16 MiB).
+	if v := os.Getenv("DATANODE_SEAL_SLACK"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < 1 {
+			return fmt.Errorf("DATANODE_SEAL_SLACK: 1 이상의 바이트 수여야 한다(%q)", v)
+		}
+		opts.SealSlack = n
+	}
 	st, rep, err := store.Open(dir, opts)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
-	if rep.TruncatedBytes > 0 {
-		log.Warn("쓰다 만 볼륨 꼬리를 잘라 냈다", "volume", rep.TruncatedVolume, "bytes", rep.TruncatedBytes)
+	for vol, n := range rep.Truncated {
+		log.Warn("쓰다 만 볼륨 꼬리를 잘라 냈다", "volume", vol, "bytes", n)
 	}
 
 	srv := &http.Server{
@@ -114,7 +130,8 @@ func serve(log *slog.Logger, dir string) error {
 	}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
-	log.Info("datanode 기동", "addr", srv.Addr, "dir", dir)
+	log.Info("datanode 기동", "addr", srv.Addr, "dir", dir, "write_volumes", st.WriteVolumeLimit(),
+		"open_write_volumes", rep.WriteVolumes)
 
 	select {
 	case err := <-errc:

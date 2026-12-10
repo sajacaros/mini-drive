@@ -239,7 +239,8 @@ func (s *Syncer) rebuildShard(ctx context.Context, in SyncInstruction, id store.
 	}
 	defer rc.Close()
 	if _, err := s.store.PutWithID(in.Group, id, rc, shardSize, nil,
-		&store.Shard{Index: in.Shard, LogicalSize: *b.LogicalSize}); err != nil {
+		&store.Shard{Index: in.Shard, LogicalSize: *b.LogicalSize, DataShards: codec.DataShards(),
+			ParityShards: codec.ParityShards()}); err != nil {
 		return fmt.Errorf("blob %s 조각 저장: %w", id, err)
 	}
 	st.stored += shardSize

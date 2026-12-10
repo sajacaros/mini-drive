@@ -48,7 +48,9 @@ func TestEightPlusFourWriteReadAndSurviveFourLostShards(t *testing.T) {
 	var stored int64
 	for i, n := range nodes {
 		b, err := n.store.Get(mustID(t, pr.BlobID))
-		if err != nil || b.Shard == nil || b.Shard.Index != i || b.Size != shard {
+		// 3-5: 주 노드가 부호(8+4)를 조각마다 실어 보내 노드 매핑·needle v3 헤더에 남는다
+		if err != nil || b.Shard == nil || b.Shard.Index != i || b.Size != shard || b.Shard.DataShards != 8 ||
+			b.Shard.ParityShards != 4 {
 			t.Fatalf("노드 %d 조각 %+v %v", i, b, err)
 		}
 		stored += b.Size

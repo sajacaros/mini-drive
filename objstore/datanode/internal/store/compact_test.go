@@ -94,9 +94,11 @@ func TestCompactReclaimsGarbageAndKeepsLiveBlobs(t *testing.T) {
 	}
 }
 
+// 이 파일의 압축 테스트 중 "먼저 쓴 볼륨이 봉인돼 있다"에 기대는 것은 쓰기 볼륨 하나(WriteVolumes: 1)로 돈다 —
+// 쓰기 볼륨이 여럿이면 거의 찬 볼륨이 다른 볼륨에 자리가 필요할 때까지 열려 있다(spec 3-5절).
 func TestCompactWaitsForReadersBeforeDeletingFile(t *testing.T) {
 	dir := t.TempDir()
-	s := openT(t, dir, Options{VolumeMax: 4096})
+	s := openT(t, dir, Options{VolumeMax: 4096, WriteVolumes: 1})
 	ids, data := putMany(t, s, 8)
 	for _, id := range ids[1:4] {
 		s.Delete(id)
@@ -191,7 +193,7 @@ func TestCompactConcurrentWithPutsAndReads(t *testing.T) {
 // 볼륨 행을 지운 뒤 파일을 지우기 전에 죽은 상황.
 func TestOrphanVolumeFileRemovedOnOpen(t *testing.T) {
 	dir := t.TempDir()
-	s, _, _ := Open(dir, Options{VolumeMax: 4096})
+	s, _, _ := Open(dir, Options{VolumeMax: 4096, WriteVolumes: 1})
 	ids, _ := putMany(t, s, 8)
 	for _, id := range ids[:4] {
 		s.Delete(id)

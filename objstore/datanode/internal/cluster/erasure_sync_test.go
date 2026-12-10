@@ -100,7 +100,7 @@ func TestReplacementMemberRebuildsItsShard(t *testing.T) {
 		}
 		stored += int64(len(got))
 		b, _ := replacement.store.Get(id)
-		if b.Shard == nil || b.Shard.Index != 2 {
+		if b.Shard == nil || b.Shard.Index != 2 || b.Shard.DataShards != 4 || b.Shard.ParityShards != 2 {
 			t.Fatalf("조각 정보 %+v", b.Shard)
 		}
 		b.Close()
