@@ -45,8 +45,10 @@ func (s *Store) Scrub(bytesPerSecond int64) (ScrubReport, error) {
 			rep.Bytes += size
 			if !ok {
 				rep.NewCorrupt++
-				if _, err := s.db.Exec(`UPDATE blobs SET corrupt_at = ? WHERE blob_id = ?`,
-					time.Now().UnixMilli(), id.String()); err != nil {
+				s.dbw.Lock()
+				_, err := s.db.Exec(`UPDATE blobs SET corrupt_at = ? WHERE blob_id = ?`, time.Now().UnixMilli(), id.String())
+				s.dbw.Unlock()
+				if err != nil {
 					return rep, err
 				}
 			}

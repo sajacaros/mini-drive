@@ -187,6 +187,8 @@ func (s *Store) compactVolume(volume uint32) (int, int64, error) {
 	}
 
 	// 남은 행은 삭제 표시된 blob 뿐이다. 행을 지운 뒤 파일을 은퇴시킨다 — 그 사이에 죽으면 기동 시 고아 파일로 지워진다.
+	s.dbw.Lock()
+	defer s.dbw.Unlock()
 	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, 0, err
@@ -203,20 +205,16 @@ func (s *Store) compactVolume(volume uint32) (int, int64, error) {
 	return len(live), movedBytes, s.handles.retire(volume)
 }
 
-// moveBatch 는 live[start:] 에서 compactBatchBytes 정도를 쓰기 볼륨으로 옮기고 매핑을 커밋한다.
-// 쓰기 볼륨이 차면 거기까지 커밋하고 끝낸다(다음 호출이 새 볼륨에 이어 쓴다). 옮긴 끝 위치를 돌려준다.
+// moveBatch 는 live[start:] 에서 compactBatchBytes 정도를 쓰기 볼륨 하나에 옮기고 매핑을 커밋한다. 볼륨은 업로드와
+// 같은 규칙(acquireVolume)으로 고른다 — 압축이 한 볼륨을 잡고 있어도 업로드는 다른 쓰기 볼륨에 쓴다.
+// 그 볼륨이 차면 거기까지 커밋하고 끝낸다(다음 호출이 다른 볼륨에 이어 쓴다). 옮긴 끝 위치를 돌려준다.
 func (s *Store) moveBatch(src *os.File, live []liveNeedle, start int) (int, int64, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.active == nil {
-		return 0, 0, errors.New("저장 엔진이 닫혔다")
+	v, err := s.acquireVolume(needleSize(live[start].format, live[start].len))
+	if err != nil {
+		return 0, 0, err
 	}
-	if s.active.size > 0 && s.active.size+needleSize(live[start].format, live[start].len) > s.opts.VolumeMax {
-		if err := s.rollover(); err != nil {
-			return 0, 0, err
-		}
-	}
-	v := s.active
+	committed := v.size
+	defer func() { s.releaseVolume(v, committed) }()
 	type move struct {
 		id     string
 		offset int64
@@ -243,30 +241,29 @@ func (s *Store) moveBatch(src *os.File, live []liveNeedle, start int) (int, int6
 		v.f.Truncate(v.size)
 		return 0, 0, err
 	}
-	tx, err := s.db.Begin()
+	err = func() error {
+		s.dbw.Lock()
+		defer s.dbw.Unlock()
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		for _, m := range moves {
+			if _, err := tx.Exec(`UPDATE blobs SET volume_id = ?, offset = ? WHERE blob_id = ?`, v.id, m.offset, m.id); err != nil {
+				tx.Rollback()
+				return err
+			}
+		}
+		if _, err := tx.Exec(`UPDATE volumes SET size = ? WHERE volume_id = ?`, writeAt, v.id); err != nil {
+			tx.Rollback()
+			return err
+		}
+		return tx.Commit()
+	}()
 	if err != nil {
 		v.f.Truncate(v.size)
 		return 0, 0, err
 	}
-	for _, m := range moves {
-		if _, err := tx.Exec(`UPDATE blobs SET volume_id = ?, offset = ? WHERE blob_id = ?`, v.id, m.offset, m.id); err != nil {
-			tx.Rollback()
-			v.f.Truncate(v.size)
-			return 0, 0, err
-		}
-	}
-	if _, err := tx.Exec(`UPDATE volumes SET size = ? WHERE volume_id = ?`, writeAt, v.id); err != nil {
-		tx.Rollback()
-		v.f.Truncate(v.size)
-		return 0, 0, err
-	}
-	if err := tx.Commit(); err != nil {
-		v.f.Truncate(v.size)
-		return 0, 0, err
-	}
-	v.size = writeAt
-	if v.size >= s.opts.VolumeMax {
-		_ = s.rollover()
-	}
+	committed = writeAt
 	return end, bytes, nil
 }

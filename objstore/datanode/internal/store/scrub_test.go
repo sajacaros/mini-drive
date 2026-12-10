@@ -104,9 +104,7 @@ func TestMigratesV1Store(t *testing.T) {
 	}
 	s.Delete(first)
 	delete(want, first)
-	s.mu.Lock()
-	s.rollover()
-	s.mu.Unlock()
+	s.sealVolumes(s.writeVolumeIDs())
 	if _, err := s.Compact(0.1); err != nil {
 		t.Fatal(err)
 	}
