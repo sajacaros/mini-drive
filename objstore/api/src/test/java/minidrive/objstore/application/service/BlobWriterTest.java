@@ -34,6 +34,27 @@ class BlobWriterTest {
     }
 
     @Test
+    void 서명이_본문을_덮지_않으면_SHA256_을_계산하지_않는다() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger made = new java.util.concurrent.atomic.AtomicInteger();
+        BlobWriter counting = new BlobWriter(store, () -> {
+            made.incrementAndGet();
+            try {
+                return java.security.MessageDigest.getInstance("SHA-256");
+            } catch (java.security.NoSuchAlgorithmException e) {
+                throw new IllegalStateException(e);
+            }
+        });
+        counting.write(body(data, 5, Optional.empty(), Optional.empty())); // UNSIGNED-PAYLOAD·presigned
+        assertThat(made).as("비교할 값이 없으면 계산하지 않는다").hasValue(0);
+        counting.write(body(data, 5, Optional.empty(),
+                Optional.of("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")));
+        assertThat(made).hasValue(1);
+        assertThatThrownBy(() -> counting.write(body(data, 5, Optional.empty(), Optional.of("00".repeat(32)))))
+                .isInstanceOfSatisfying(ObjstoreException.class,
+                        e -> assertThat(e.type()).isEqualTo(ErrorType.CONTENT_SHA256_MISMATCH));
+    }
+
+    @Test
     void 서명된_본문_해시가_다르면_방금_쓴_blob_을_지우고_거절한다() {
         assertRejected(body(data, 5, Optional.empty(), Optional.of("00".repeat(32))), ErrorType.CONTENT_SHA256_MISMATCH);
         assertThat(store.size()).isZero();
