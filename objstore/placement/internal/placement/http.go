@@ -17,7 +17,8 @@ const TokenHeader = "X-Objstore-Token"
 //	GET  /cluster     클러스터 맵(그룹·구성원·노드)
 //	POST /assign      ?size= 의 blob 을 쓸 그룹 → {"group","scheme","primary","replicas","members"} +
 //	                  소거 코드면 {"data_shards","parity_shards"}. 없으면 503
-//	POST /suspect     {"urls":[...]} 데이터 경로가 닿지 못한 노드 — 다음 하트비트까지 쓰기 배정에서 뺀다
+//	POST /suspect     {"urls":[...], "reporter":"dn3"} 데이터 경로가 닿지 못한 노드. 배치 서비스가 /health 를 직접
+//	                  찔러 보고(최대 1초) 자기도 닿지 못하면 다음 하트비트까지 의심으로 표시한다 → {"suspected": n}
 //	GET  /health      인증 없음
 func Handler(s *Service, token string, log *slog.Logger) http.Handler {
 	h := &handler{s: s, token: token, log: log}
@@ -105,19 +106,21 @@ func (h *handler) assign(w http.ResponseWriter, r *http.Request) {
 
 func (h *handler) suspect(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		URLs []string `json:"urls"`
+		URLs     []string `json:"urls"`
+		Reporter string   `json:"reporter"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "JSON 이 올바르지 않다")
 		return
 	}
-	known := 0
-	for _, u := range req.URLs {
-		if h.s.Suspect(u) {
-			known++
-		}
+	if len(req.URLs) > 64 {
+		writeError(w, http.StatusBadRequest, "주소가 너무 많다")
+		return
 	}
-	writeJSON(w, map[string]int{"suspected": known})
+	if req.Reporter == "" {
+		req.Reporter = "unknown"
+	}
+	writeJSON(w, map[string]int{"suspected": h.s.Report(req.Reporter, req.URLs)})
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
