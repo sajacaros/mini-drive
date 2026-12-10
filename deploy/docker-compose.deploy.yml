@@ -270,6 +270,8 @@ services:
       PLACEMENT_REBALANCE_INTERVAL: ${PLACEMENT_REBALANCE_INTERVAL:-30s}
       PLACEMENT_REBALANCE_DRAIN: ${PLACEMENT_REBALANCE_DRAIN:-30s}
       PLACEMENT_REBALANCE_RATE: ${PLACEMENT_REBALANCE_RATE:-33554432}
+      # 의심 보고(spec 13절) — 보고받은 노드의 /health 를 이 시간 안에 직접 찔러 보고 닿지 못할 때만 의심으로 표시
+      PLACEMENT_PROBE_TIMEOUT: ${PLACEMENT_PROBE_TIMEOUT:-1s}
     volumes:
       - objstore_placement:/data
     healthcheck:
