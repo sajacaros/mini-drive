@@ -1,6 +1,7 @@
 package minidrive.objstore.adapter.out.cluster;
 
 import java.io.InputStream;
+import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -32,11 +33,19 @@ class ClusterBlobStore implements BlobStore {
     private final PlacementClient placement;
     private final ClusterMapCache map;
     private final DataNodeClient nodes;
+    private final SuspectReporter suspects;
 
+    /** 테스트용: 의심 보고를 부른 스레드에서 바로 보낸다. */
     ClusterBlobStore(PlacementClient placement, ClusterMapCache map, DataNodeClient nodes) {
+        this(placement, map, nodes, new SuspectReporter(placement, map, Runnable::run, Clock.systemUTC(),
+                SuspectReporter.DEFAULT_COOLDOWN));
+    }
+
+    ClusterBlobStore(PlacementClient placement, ClusterMapCache map, DataNodeClient nodes, SuspectReporter suspects) {
         this.placement = placement;
         this.map = map;
         this.nodes = nodes;
+        this.suspects = suspects;
     }
 
     @Override
@@ -52,15 +61,29 @@ class ClusterBlobStore implements BlobStore {
         }
     }
 
+    /**
+     * 동기화된 구성원을 차례로 시도한다. 닿지 못한 구성원(연결 실패 — HTTP 로 실패를 답한 노드는 살아 있으므로 빼고)과
+     * 소거 코드 코디네이터가 알려 준 닿지 못한 조각 노드는 배치 서비스에 알린다(비동기, spec 13절). 읽기가 성공해도 알린다 —
+     * 이 요청은 버텼지만 다음 요청들이 같은 노드에 연결 제한(2초)을 기다리지 않게.
+     */
     @Override
     public InputStream open(Segment segment) {
         GroupView group = groupOf(segment.blobId().group());
         NodeUnavailableException last = null;
+        List<String> unreachable = new ArrayList<>();
         for (MemberView member : group.readable()) {
             try {
-                return nodes.open(member.url(), segment, group.shardRoute());
+                DataNodeClient.Opened opened = nodes.open(member.url(), segment, group.shardRoute());
+                unreachable.addAll(opened.unreachable());
+                if (!unreachable.isEmpty()) {
+                    suspects.report(unreachable);
+                }
+                return opened.body();
             } catch (NodeUnavailableException e) {
                 last = e;
+                if (e.status() == 0) {
+                    unreachable.add(member.url()); // 닿지 못했다. 503 등은 노드가 살아서 답한 것
+                }
                 if (group.erasure() && e.status() == 503) {
                     // 닿는 코디네이터가 조각을 모을 수 없다고 답했다 — 다른 구성원도 같은 조각들을 보므로 더 물어봐야 소용없다
                     log.warn("소거 코드 그룹 {} 의 조각을 모을 수 없다: {}", group.id(), e.getMessage());
@@ -68,6 +91,9 @@ class ClusterBlobStore implements BlobStore {
                 }
                 log.warn("구성원 {} 에서 읽지 못해 다음 구성원으로 넘어간다: {}", member.nodeId(), e.getMessage());
             }
+        }
+        if (!unreachable.isEmpty()) {
+            suspects.report(unreachable);
         }
         map.refresh();
         throw unavailable("그룹 %d 의 어느 구성원에서도 blob %s 을 읽을 수 없다".formatted(group.id(), segment.blobId()), last);

@@ -42,10 +42,14 @@ class PlacementClient {
         }
     }
 
-    /** 데이터 경로가 닿지 못한 노드를 알린다(최선 노력). 배치 서비스는 다음 하트비트까지 그 노드를 쓰기 배정에서 뺀다. */
+    /**
+     * 데이터 경로가 닿지 못한 노드를 알린다(최선 노력). 배치 서비스는 그 노드를 직접 찔러 보고(최대 1초) 자기도 닿지
+     * 못하면 다음 하트비트까지 의심으로 표시한다 — 쓰기 배정에서 빼고 클러스터 맵에 suspect 로 싣는다(spec 13절).
+     * 확인이 끝나야 돌아온다.
+     */
     void suspect(List<String> nodeUrls) {
         try {
-            client.post().uri("/suspect").body(Map.of("urls", nodeUrls)).retrieve().toBodilessEntity();
+            client.post().uri("/suspect").body(Map.of("urls", nodeUrls, "reporter", "api")).retrieve().toBodilessEntity();
         } catch (RestClientException e) {
             // 배치 서비스에 닿지 못하면 하트비트 시간 초과가 결국 같은 일을 한다.
         }

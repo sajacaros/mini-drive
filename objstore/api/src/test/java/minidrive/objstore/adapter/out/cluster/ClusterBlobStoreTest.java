@@ -41,6 +41,7 @@ class ClusterBlobStoreTest {
     private final PlacementClient placement = new PlacementClient(null) {
         @Override
         ClusterMap fetchMap() {
+            mapFetches++;
             return clusterMap;
         }
 
@@ -57,9 +58,13 @@ class ClusterBlobStoreTest {
     };
 
     private final List<String> suspected = new ArrayList<>();
+    private final List<String> ecSuspected = new ArrayList<>();
+    private int mapFetches;
     private final List<Long> assignedSizes = new ArrayList<>();
     private final List<Optional<ClusterMap.ShardRoute>> shardHeaders = new ArrayList<>();
     private boolean replicaFails;
+    /** 소거 코드 코디네이터가 응답 헤더로 알려 주는 닿지 못한 조각 노드. */
+    private List<String> coordinatorUnreachable = List.of();
 
     private final Set<String> downNodes = new HashSet<>();
     private final List<String> readFrom = new ArrayList<>();
@@ -78,13 +83,13 @@ class ClusterBlobStoreTest {
 
     private final DataNodeClient nodes = new DataNodeClient(null) {
         @Override
-        InputStream open(String node, Segment segment, Optional<ClusterMap.ShardRoute> shards) {
+        Opened open(String node, Segment segment, Optional<ClusterMap.ShardRoute> shards) {
             readFrom.add(node);
             shardHeaders.add(shards);
             if (downNodes.contains(node)) {
                 throw new NodeUnavailableException(node + " 다운", null);
             }
-            return new ByteArrayInputStream(node.getBytes());
+            return new Opened(new ByteArrayInputStream(node.getBytes()), coordinatorUnreachable);
         }
 
         @Override
@@ -225,10 +230,15 @@ class ClusterBlobStoreTest {
             ClusterMap fetchMap() {
                 return ecMap;
             }
+
+            @Override
+            void suspect(List<String> nodeUrls) {
+                ecSuspected.addAll(nodeUrls);
+            }
         };
         DataNodeClient cannotGather = new DataNodeClient(null) {
             @Override
-            InputStream open(String node, Segment segment, Optional<ClusterMap.ShardRoute> shards) {
+            Opened open(String node, Segment segment, Optional<ClusterMap.ShardRoute> shards) {
                 readFrom.add(node);
                 throw new NodeUnavailableException(node + ": 조각을 모을 수 없다", 503);
             }
@@ -237,6 +247,57 @@ class ClusterBlobStoreTest {
                 new ClusterMapCache(ecPlacement, Duration.ofSeconds(5), Clock.systemUTC()), cannotGather);
         assertThatThrownBy(() -> ecStore.open(segmentIn(7))).isInstanceOf(ObjstoreException.class);
         assertThat(readFrom).containsExactly("http://p");
+        assertThat(ecSuspected).as("503 은 노드가 살아서 답한 것 — 의심으로 알리지 않는다").isEmpty();
+    }
+
+    @Test
+    void 읽기가_구성원에_닿지_못하면_다음_구성원에서_읽고_닿지_못한_노드를_알린다() throws IOException {
+        downNodes.add("http://c");
+        try (InputStream in = store.open(segmentIn(1))) {
+            assertThat(new String(in.readAllBytes())).isEqualTo("http://a");
+        }
+        assertThat(suspected).containsExactly("http://c");
+        assertThat(mapFetches).as("알린 뒤 클러스터 맵을 새로 받는다").isGreaterThanOrEqualTo(2);
+        // 같은 노드는 5초 안에 다시 알리지 않는다
+        store.open(segmentIn(1)).close();
+        assertThat(suspected).containsExactly("http://c");
+    }
+
+    @Test
+    void 모든_구성원에_닿지_못해도_알린다() {
+        downNodes.addAll(List.of("http://c", "http://a"));
+        assertThatThrownBy(() -> store.open(segmentIn(1))).isInstanceOf(ObjstoreException.class);
+        assertThat(suspected).containsExactlyInAnyOrder("http://c", "http://a");
+    }
+
+    @Test
+    void 코디네이터가_복원에_성공해도_닿지_못한_조각_노드를_알린다() throws IOException {
+        coordinatorUnreachable = List.of("http://s");
+        try (InputStream in = store.open(segmentIn(2))) {
+            assertThat(new String(in.readAllBytes())).isEqualTo("http://c");
+        }
+        assertThat(suspected).containsExactly("http://s");
+    }
+
+    @Test
+    void 배치_서비스가_죽어_있어도_읽기는_된다() throws IOException {
+        PlacementClient deadPlacement = new PlacementClient(null) {
+            @Override
+            ClusterMap fetchMap() {
+                return clusterMap;
+            }
+
+            @Override
+            void suspect(List<String> nodeUrls) {
+                throw new IllegalStateException("배치 서비스 다운");
+            }
+        };
+        ClusterBlobStore deadStore = new ClusterBlobStore(deadPlacement,
+                new ClusterMapCache(deadPlacement, Duration.ofSeconds(5), Clock.systemUTC()), nodes);
+        downNodes.add("http://c");
+        try (InputStream in = deadStore.open(segmentIn(1))) {
+            assertThat(new String(in.readAllBytes())).isEqualTo("http://a");
+        }
     }
 
     @Test
