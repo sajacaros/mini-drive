@@ -1,4 +1,4 @@
--- 버전 관리 (spec/objstore-design.md 9.6절)
+-- 버전 관리 (spec/objstore-design.md 4.3절)
 ALTER TABLE buckets ADD COLUMN versioning TEXT NOT NULL DEFAULT 'UNVERSIONED';
 
 -- 기존 행은 키마다 'null' 버전 하나뿐이므로 모두 최신이다.

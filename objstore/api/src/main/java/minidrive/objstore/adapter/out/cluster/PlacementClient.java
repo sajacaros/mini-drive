@@ -7,7 +7,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 
-/** 배치 서비스 호출(spec 10.3절): 클러스터 맵과 쓰기 그룹 배정. */
+/** 배치 서비스 호출(spec 6.3절): 클러스터 맵과 쓰기 그룹 배정. */
 class PlacementClient {
 
     private final RestClient client;
@@ -44,7 +44,7 @@ class PlacementClient {
 
     /**
      * 데이터 경로가 닿지 못한 노드를 알린다(최선 노력). 배치 서비스는 그 노드를 직접 찔러 보고(최대 1초) 자기도 닿지
-     * 못하면 다음 하트비트까지 의심으로 표시한다 — 쓰기 배정에서 빼고 클러스터 맵에 suspect 로 싣는다(spec 13절).
+     * 못하면 다음 하트비트까지 의심으로 표시한다 — 쓰기 배정에서 빼고 클러스터 맵에 suspect 로 싣는다(spec 8.2절).
      * 확인이 끝나야 돌아온다.
      */
     void suspect(List<String> nodeUrls) {
@@ -57,7 +57,7 @@ class PlacementClient {
 
     /**
      * 쓰기 실패를 알린다(최선 노력). 노드 의심(위와 같은 탐침)과 별개로 배치 서비스는 그 그룹을 짧게(기본 5초) 쓰기
-     * 배정에서 뺀다 — 주·부 노드 사이만 끊겨 탐침은 성공해도 그 그룹의 쓰기는 실패하므로(spec 13절).
+     * 배정에서 뺀다 — 주·부 노드 사이만 끊겨 탐침은 성공해도 그 그룹의 쓰기는 실패하므로(spec 8.2절).
      */
     void reportWriteFailure(int group, List<String> nodeUrls) {
         try {

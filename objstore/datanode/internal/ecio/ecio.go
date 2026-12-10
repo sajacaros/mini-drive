@@ -1,4 +1,4 @@
-// Package ecio 는 소거 코드 조각의 읽기·복원이다(spec/objstore-design.md 10.9절).
+// Package ecio 는 소거 코드 조각의 읽기·복원이다(spec/objstore-design.md 7.1절).
 //
 // 조각은 데이터 노드마다 하나씩 흩어져 있다. 조각 i 의 [start, end) 를 읽을 때 주인에게서 바로 읽고,
 // 주인에게 닿지 못하면 다른 조각들의 같은 위치를 읽어 복원한다. 읽기(코디네이터)와 재복제(대체 구성원)가 같이 쓴다.
@@ -195,7 +195,7 @@ func RemoteFetcher(client *http.Client, token, blobID string, urls []string, sel
 }
 
 // UnreachableError 는 노드에 닿지 못했다는 오류다(연결·이름 풀이 실패, 응답 헤더 전에 끊김). 노드가 HTTP 로 실패를
-// 답한 경우(404·503·다른 자리 조각)는 아니다 — 그 노드는 살아 있다. 이것만 배치 서비스에 의심으로 알린다(spec 13절).
+// 답한 경우(404·503·다른 자리 조각)는 아니다 — 그 노드는 살아 있다. 이것만 배치 서비스에 의심으로 알린다(spec 8.2절).
 type UnreachableError struct {
 	URL string
 	Err error

@@ -14,7 +14,7 @@
 //	DATANODE_SCRUB_INTERVAL        스크럽 주기(기본 24h, 0 이면 끔)
 //	DATANODE_SCRUB_RATE_MB         스크럽 읽기 속도 상한(MiB/s, 기본 50)
 //	DATANODE_PLACEMENT_URL         배치 서비스 주소. 비면 하트비트를 보내지 않는다(단일 노드)
-//	                               닿지 못한 다른 노드도 여기 /suspect 로 알린다(spec 13절, 같은 대상은 5초에 한 번)
+//	                               닿지 못한 다른 노드도 여기 /suspect 로 알린다(spec 8.2절, 같은 대상은 5초에 한 번)
 //	DATANODE_ID / DATANODE_ZONE    배치 서비스에 알리는 노드 id(재기동해도 같아야 한다)·장애 도메인
 //	DATANODE_PUBLIC_URL            다른 노드·API 가 이 노드에 닿는 주소
 //	DATANODE_TOKEN       클러스터 공유 토큰(API·다른 노드·배치 서비스). 비어 있으면 기동하지 않는다
@@ -89,7 +89,7 @@ func serve(log *slog.Logger, dir string) error {
 		}
 		opts.VolumeMax = n
 	}
-	// 동시 쓰기 볼륨 수(spec 3-5절). 비우면 GOMAXPROCS ≤ 2 는 그 수, 아니면 ⌈log2 GOMAXPROCS⌉.
+	// 동시 쓰기 볼륨 수(spec 3.2절). 비우면 GOMAXPROCS ≤ 2 는 그 수, 아니면 ⌈log2 GOMAXPROCS⌉.
 	if v := os.Getenv("DATANODE_WRITE_VOLUMES"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 {
@@ -114,7 +114,7 @@ func serve(log *slog.Logger, dir string) error {
 		log.Warn("쓰다 만 볼륨 꼬리를 잘라 냈다", "volume", vol, "bytes", n)
 	}
 
-	// 닿지 못한 노드를 배치 서비스에 알린다(spec 13절). 배치 서비스가 없으면(단일 노드) nil — 알리지 않는다
+	// 닿지 못한 노드를 배치 서비스에 알린다(spec 8.2절). 배치 서비스가 없으면(단일 노드) nil — 알리지 않는다
 	var reporter *suspect.Reporter
 	if placement := os.Getenv("DATANODE_PLACEMENT_URL"); placement != "" {
 		reporter = suspect.New(os.Getenv("DATANODE_ID"), placement, token, log)
@@ -167,7 +167,7 @@ func healthcheck() error {
 	return nil
 }
 
-// startCompaction 은 주기적으로 압축을 돌린다(spec/objstore-design.md 9.2절).
+// startCompaction 은 주기적으로 압축을 돌린다(spec/objstore-design.md 5.2절).
 func startCompaction(ctx context.Context, log *slog.Logger, st *store.Store) error {
 	interval, err := time.ParseDuration(env("DATANODE_COMPACT_INTERVAL", "1h"))
 	if err != nil {
@@ -201,7 +201,7 @@ func startCompaction(ctx context.Context, log *slog.Logger, st *store.Store) err
 	return nil
 }
 
-// startScrubbing 은 주기적으로 스크럽을 돌린다(spec/objstore-design.md 9.5절).
+// startScrubbing 은 주기적으로 스크럽을 돌린다(spec/objstore-design.md 5.4절).
 func startScrubbing(ctx context.Context, log *slog.Logger, st *store.Store) error {
 	interval, err := time.ParseDuration(env("DATANODE_SCRUB_INTERVAL", "24h"))
 	if err != nil {
@@ -238,7 +238,7 @@ func startScrubbing(ctx context.Context, log *slog.Logger, st *store.Store) erro
 	return nil
 }
 
-// startHeartbeat 는 배치 서비스에 하트비트를 보낸다(spec/objstore-design.md 10.4절).
+// startHeartbeat 는 배치 서비스에 하트비트를 보낸다(spec/objstore-design.md 8.4절).
 func startHeartbeat(ctx context.Context, log *slog.Logger, st *store.Store, dir, token string,
 	suspects *suspect.Reporter) error {
 	placement := os.Getenv("DATANODE_PLACEMENT_URL")

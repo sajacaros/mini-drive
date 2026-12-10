@@ -19,7 +19,7 @@ type ScrubReport struct {
 const scrubPage = 500
 
 // Scrub 은 살아 있는 needle 을 처음부터 끝까지 다시 읽어 헤더(magic·blob id·길이)와 CRC 를 확인한다
-// (spec/objstore-design.md 9.5절). 읽기 경로는 blob 전체를 읽을 때만 CRC 를 보므로, 아무도 읽지 않는
+// (spec/objstore-design.md 5.4절). 읽기 경로는 blob 전체를 읽을 때만 CRC 를 보므로, 아무도 읽지 않는
 // 데이터의 손상은 이걸로만 드러난다. 손상된 blob 은 corrupt_at 을 적어 더는 내주지 않는다.
 //
 // bytesPerSecond 가 0 보다 크면 그 속도를 넘지 않게 쉬어 가며 읽는다 — 업로드·다운로드와 디스크를 나눠 쓴다.

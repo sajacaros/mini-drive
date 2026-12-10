@@ -20,7 +20,7 @@ class MaintenanceConfiguration {
      * @param enabled      주기 실행 여부(끄면 /_objstore/* 로만 돈다)
      * @param interval     실행 간격
      * @param initialDelay 기동 후 첫 실행까지
-     * @param grace        안 쓰인 blob 을 지우기까지 기다리는 시간(spec 9.1절)
+     * @param grace        안 쓰인 blob 을 지우기까지 기다리는 시간(spec 5.1절)
      */
     @ConfigurationProperties("objstore.gc")
     record GcProperties(Boolean enabled, Duration interval, Duration initialDelay, Duration grace) {

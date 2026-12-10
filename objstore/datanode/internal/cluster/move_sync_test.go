@@ -18,7 +18,7 @@ import (
 	"github.com/sajacaros/mini-drive/objstore/datanode/internal/store"
 )
 
-// 3-6: 계획된 대체(재균형)에서는 옛 구성원이 살아 있으므로 조각을 재구성하지 않고 그대로 복사한다(spec 12절).
+// 3-6: 계획된 대체(재균형)에서는 옛 구성원이 살아 있으므로 조각을 재구성하지 않고 그대로 복사한다(spec 9절).
 
 func putEC(t *testing.T, nodes []ecNode, group int, code string, sizes ...int) []store.BlobID {
 	t.Helper()

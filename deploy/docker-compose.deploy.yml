@@ -58,18 +58,18 @@ x-backend-env: &backend-env
 x-datanode-env: &datanode-env
   DATANODE_TOKEN: ${OBJSTORE_DATANODE_TOKEN:?deploy/.env 에 OBJSTORE_DATANODE_TOKEN 을 넣는다}
   DATANODE_PLACEMENT_URL: http://objstore-placement:8081
-  # 쓰레기 비율이 기준 이상인 봉인 볼륨을 주기적으로 압축한다(spec/objstore-design.md 9.2절)
+  # 쓰레기 비율이 기준 이상인 봉인 볼륨을 주기적으로 압축한다(spec/objstore-design.md 5.2절)
   DATANODE_VOLUME_MAX: ${DATANODE_VOLUME_MAX:-1073741824}   # 볼륨 봉인 크기(바이트)
-  # 동시 쓰기 볼륨 수(spec 3-5절). 비우면 코어 2개까지는 코어 수, 그 위는 ⌈log2 코어 수⌉(1→1, 2→2, 4→2, 8→3).
+  # 동시 쓰기 볼륨 수(spec 3.2절). 비우면 코어 2개까지는 코어 수, 그 위는 ⌈log2 코어 수⌉(1→1, 2→2, 4→2, 8→3).
   # GOMAXPROCS 는 컨테이너 CPU 제한을 따른다 — 데이터 노드에 cpus 2 를 주므로 2개
   DATANODE_WRITE_VOLUMES: ${DATANODE_WRITE_VOLUMES:-}
   DATANODE_COMPACT_INTERVAL: ${DATANODE_COMPACT_INTERVAL:-1h}
   DATANODE_COMPACT_MIN_GARBAGE: ${DATANODE_COMPACT_MIN_GARBAGE:-0.5}
-  # 살아 있는 needle 을 다시 읽어 CRC·헤더를 확인한다(spec 9.5절). 디스크를 나눠 쓰게 속도를 묶는다
+  # 살아 있는 needle 을 다시 읽어 CRC·헤더를 확인한다(spec 5.4절). 디스크를 나눠 쓰게 속도를 묶는다
   DATANODE_SCRUB_INTERVAL: ${DATANODE_SCRUB_INTERVAL:-24h}
   DATANODE_SCRUB_RATE_MB: ${DATANODE_SCRUB_RATE_MB:-50}
 
-# 데이터 노드의 공통 정의(spec/objstore-design.md 10절). 노드마다 id·zone·주소·볼륨만 다르다.
+# 데이터 노드의 공통 정의(spec/objstore-design.md 2.4절). 노드마다 id·zone·주소·볼륨만 다르다.
 # 병합(<<)은 얕아서 environment 는 노드마다 *datanode-env 를 다시 병합한다.
 x-datanode: &datanode
   build: ../objstore/datanode
@@ -242,10 +242,10 @@ services:
     networks:
       - minidrive
 
-  # ── 데이터 노드 14개(zone a~n)와 배치 서비스 (spec/objstore-design.md 10절) ──
+  # ── 데이터 노드 14개(zone a~n)와 배치 서비스 (spec/objstore-design.md 6절) ──
   # 그룹: 3중 복제 4개 + 소거 코드 4+2(노드 6개) 1개 + 8+4(노드 12개) 1개, 구성원은 모두 서로 다른 zone.
   # 14개인 건 가장 넓은 8+4 그룹 밖에도 노드가 둘 남아, 구성원 하나를 잃으면 다른 zone 의 노드가 대체해
-  # 조각을 재구성할 수 있게 하려는 것이다(spec 10.11절). 복제 그룹은 노드마다 다른 묶음이라 노드 하나가 죽어도
+  # 조각을 재구성할 수 있게 하려는 것이다(spec 6.2절). 복제 그룹은 노드마다 다른 묶음이라 노드 하나가 죽어도
   # 그 노드가 없는 그룹으로 계속 쓴다.
   # 한 호스트의 한 디스크라 실제 장애 도메인 분리는 아니다 — 구조와 동작을 배우는 구성이다.
   objstore-placement:
@@ -257,20 +257,20 @@ services:
       PLACEMENT_TOKEN: ${OBJSTORE_DATANODE_TOKEN:?deploy/.env 에 OBJSTORE_DATANODE_TOKEN 을 넣는다}
       PLACEMENT_REPLICAS: ${PLACEMENT_REPLICAS:-3}
       PLACEMENT_GROUPS: ${PLACEMENT_GROUPS:-4}
-      # 이만큼 다운인 구성원은 다른 노드로 대체하고 재복제한다(spec 10.4절). 재기동·배포로 잠깐 내려간 노드는 대체하지 않는다
+      # 이만큼 다운인 구성원은 다른 노드로 대체하고 재복제한다(spec 8.4절). 재기동·배포로 잠깐 내려간 노드는 대체하지 않는다
       PLACEMENT_REPLACE_AFTER: ${PLACEMENT_REPLACE_AFTER:-5m}
-      # 소거 코드 그룹 "부호:그룹 수"(spec 10.11절). 4+2 는 노드 6개, 8+4 는 노드 12개를 쓴다.
+      # 소거 코드 그룹 "부호:그룹 수"(spec 6.2절). 4+2 는 노드 6개, 8+4 는 노드 12개를 쓴다.
       # (3-3 의 PLACEMENT_EC_GROUPS 는 이 값이 비어 있을 때만 4+2:N 으로 읽는다)
       PLACEMENT_EC_PROFILES: ${PLACEMENT_EC_PROFILES:-4+2:1,8+4:1}
       # EC_MIN_SIZE 미만은 복제, EC_WIDE_MIN_SIZE 이상은 8+4, 그 사이는 4+2. 원하는 부호가 안 되면 다른 부호, 그다음 복제
       PLACEMENT_EC_MIN_SIZE: ${PLACEMENT_EC_MIN_SIZE:-1048576}
       PLACEMENT_EC_WIDE_MIN_SIZE: ${PLACEMENT_EC_WIDE_MIN_SIZE:-4194304}
-      # 그룹 쏠림 재균형(spec 12절) — 한 번에 한 자리씩 덜 쓰인 노드로 옮긴다(계획된 대체). off 로 끈다
+      # 그룹 쏠림 재균형(spec 9절) — 한 번에 한 자리씩 덜 쓰인 노드로 옮긴다(계획된 대체). off 로 끈다
       PLACEMENT_REBALANCE: ${PLACEMENT_REBALANCE:-on}
       PLACEMENT_REBALANCE_INTERVAL: ${PLACEMENT_REBALANCE_INTERVAL:-30s}
       PLACEMENT_REBALANCE_DRAIN: ${PLACEMENT_REBALANCE_DRAIN:-30s}
       PLACEMENT_REBALANCE_RATE: ${PLACEMENT_REBALANCE_RATE:-33554432}
-      # 의심 보고(spec 13절) — 보고받은 노드의 /health 를 이 시간 안에 직접 찔러 보고 닿지 못할 때만 의심으로 표시
+      # 의심 보고(spec 8.2절) — 보고받은 노드의 /health 를 이 시간 안에 직접 찔러 보고 닿지 못할 때만 의심으로 표시
       PLACEMENT_PROBE_TIMEOUT: ${PLACEMENT_PROBE_TIMEOUT:-1s}
       # 쓰기 실패 보고는 탐침과 상관없이 그 그룹을 이 시간 동안 쓰기 배정에서 뺀다(그룹 쉼 — 주·부 사이만 끊긴 경우)
       PLACEMENT_WRITE_COOLDOWN: ${PLACEMENT_WRITE_COOLDOWN:-5s}
@@ -291,7 +291,7 @@ services:
       - minidrive
 
   objstore-datanode-1:
-    # 1번 노드는 3차 전 단일 노드의 볼륨(objstore_data)을 그대로 쓴다 — 그 데이터가 그룹 1 이 된다(spec 10.4절)
+    # 1번 노드는 3차 전 단일 노드의 볼륨(objstore_data)을 그대로 쓴다 — 그 데이터가 그룹 1 이 된다(spec 8.4절)
     <<: *datanode
     environment:
       <<: *datanode-env
@@ -435,7 +435,7 @@ services:
       S3_ACCESS_KEY: ${S3_ACCESS_KEY}
       S3_SECRET_KEY: ${S3_SECRET_KEY}
       S3_BUCKET: ${S3_BUCKET:-minidrive}
-      # 쓰레기 수집(spec 9.1절): 주기와, 안 쓰인 blob 을 지우기까지 기다리는 유예 시간
+      # 쓰레기 수집(spec 5.1절): 주기와, 안 쓰인 blob 을 지우기까지 기다리는 유예 시간
       OBJSTORE_GC_INTERVAL: ${OBJSTORE_GC_INTERVAL:-1h}
       OBJSTORE_GC_GRACE: ${OBJSTORE_GC_GRACE:-24h}
       # 시작한 지 이만큼 지나도 끝나지 않은 멀티파트 업로드는 중단(Mini Drive 재개 세션 24h 보다 길게)

@@ -9,7 +9,7 @@ import (
 	"github.com/sajacaros/mini-drive/objstore/datanode/internal/erasure"
 )
 
-// CodeHeader 는 소거 코드 그룹의 부호 "k+m"(예: 8+4)이다(spec 10.11절). API 가 클러스터 맵에서 그룹의 부호를 읽어
+// CodeHeader 는 소거 코드 그룹의 부호 "k+m"(예: 8+4)이다(spec 6.2절). API 가 클러스터 맵에서 그룹의 부호를 읽어
 // 조각 목록(X-Objstore-Shards)과 함께 싣는다. 노드는 조각 수로 부호를 짐작하지 않는다 — 6조각이 4+2 일 수도 3+3 일 수도 있다.
 // 없으면 3-3 의 유일한 부호였던 4+2 로 본다(하위 호환).
 const CodeHeader = "X-Objstore-Code"

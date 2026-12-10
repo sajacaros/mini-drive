@@ -17,7 +17,7 @@ import minidrive.objstore.domain.object.BlobId;
 import org.springframework.stereotype.Service;
 
 /**
- * 표시·정리 쓰레기 수집(교재 9장, spec/objstore-design.md 9.1절).
+ * 표시·정리 쓰레기 수집(교재 9장, spec/objstore-design.md 5.1절).
  *
  * <ol>
  *   <li>표시: 데이터 노드의 blob 을 메타데이터 세그먼트와 대조해, 안 쓰이는 것을 후보로 적는다(처음 본 시각).

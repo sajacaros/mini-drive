@@ -4,7 +4,7 @@ import java.time.Instant;
 import java.util.Optional;
 import minidrive.objstore.domain.bucket.VersioningStatus;
 
-/** 버킷 버전 상태에 따라 쓰기·삭제가 무엇을 만드는지(spec/objstore-design.md 9.6절 표). */
+/** 버킷 버전 상태에 따라 쓰기·삭제가 무엇을 만드는지(spec/objstore-design.md 4.3절 표). */
 public final class VersioningRules {
 
     private VersioningRules() {

@@ -1,4 +1,4 @@
-// Package placement 는 배치 서비스다(spec/objstore-design.md 10절, 교재 9장 "배치 서비스").
+// Package placement 는 배치 서비스다(spec/objstore-design.md 6절, 교재 9장 "배치 서비스").
 //
 // 데이터 노드의 하트비트로 가상 클러스터 맵을 유지하고, 서로 다른 장애 도메인(zone)의 노드를 묶어
 // 복제 그룹을 만들고, 쓰기마다 쓸 수 있는 그룹을 정해 준다. 상태는 자체 SQLite 에 둔다.
@@ -33,7 +33,7 @@ type Config struct {
 	Replicas      int // 복제 그룹 크기(복제 수). 기본 3
 	DesiredGroups int // 유지할 복제 그룹 수. 기본 3
 	// ECProfiles 는 유지할 소거 코드 그룹을 부호별로 적는다(예: 4+2 하나, 8+4 하나). 비면 소거 코드를 쓰지 않는다.
-	// 그룹 크기는 k+m 이다. spec 10.9·10.11절
+	// 그룹 크기는 k+m 이다. spec 7.1·6.2절
 	ECProfiles []ECProfile
 	// ECMinSize 이상인 blob 은 쓸 수 있는 소거 코드 그룹이 있으면 그리로 보낸다. 작은 blob 은 복제가 낫다
 	// (조각 k+m 개의 헤더·요청 비용, 작은 Range 읽기도 조각 주인을 거쳐야 한다). 기본 1 MiB
@@ -47,7 +47,7 @@ type Config struct {
 	// ReplaceAfter 넘게 다운인 구성원은 다른 노드로 대체하고 재복제한다. 기본 5m — 배포·재기동처럼 잠깐
 	// 내려간 노드 때문에 그룹 전체를 다시 복제하지 않으려고 다운 판정(NodeTimeout)보다 길게 둔다.
 	ReplaceAfter time.Duration
-	// Rebalance 가 켜져 있으면 쏠린 그룹의 구성원을 덜 쓰인 노드로 옮긴다(계획된 대체, spec 12절).
+	// Rebalance 가 켜져 있으면 쏠린 그룹의 구성원을 덜 쓰인 노드로 옮긴다(계획된 대체, spec 9절).
 	Rebalance bool
 	// RebalanceInterval 마다 한 번 옮길 것을 찾는다. 기본 30s
 	RebalanceInterval time.Duration
@@ -56,12 +56,12 @@ type Config struct {
 	RebalanceDrain time.Duration
 	// RebalanceRate 는 옮기는 복사의 초당 바이트 상한이다(데이터 노드가 지킨다). 0 이면 기본 32 MiB/s, 음수면 무제한
 	RebalanceRate int64
-	// ProbeTimeout 은 의심 보고를 받았을 때 배치 서비스가 그 노드의 /health 를 직접 찔러 보는 제한 시간이다(spec 13절).
+	// ProbeTimeout 은 의심 보고를 받았을 때 배치 서비스가 그 노드의 /health 를 직접 찔러 보는 제한 시간이다(spec 8.2절).
 	// 기본 1s — 데이터 경로의 연결 제한(2초)보다 짧게.
 	ProbeTimeout time.Duration
 	// Probe 는 확인 탐침이다: 닿으면 nil. 비우면 url+"/health" GET 이 200 인지 본다(테스트에서 바꾼다).
 	Probe func(ctx context.Context, url string) error
-	// WriteCooldown 은 쓰기 실패 보고에 그룹이 실려 오면 그 그룹을 쓰기 배정에서 빼 두는 시간이다(spec 13절).
+	// WriteCooldown 은 쓰기 실패 보고에 그룹이 실려 오면 그 그룹을 쓰기 배정에서 빼 두는 시간이다(spec 8.3절).
 	// 노드 의심(탐침을 거침)과 별개다 — 주·부 노드 사이만 끊겨 탐침은 성공해도 그 그룹의 쓰기는 실패하므로. 기본 5s
 	WriteCooldown time.Duration
 	Now           func() time.Time
@@ -126,7 +126,7 @@ type Node struct {
 	LastSeen      time.Time
 	Groups        map[uint32]int // 그룹 id → 노드가 가진 blob 수(하트비트 보고)
 	// SuspectedAt 은 데이터 경로(API·데이터 노드)가 이 노드에 닿지 못했다고 알리고 배치 서비스도 닿지 못함을 확인한
-	// 시각이다(spec 13절). 그 뒤 하트비트가 오기 전까지는 쓰기 배정에서 빼고, 클러스터 맵에 suspect 로 실어 읽기에서
+	// 시각이다(spec 8.2절). 그 뒤 하트비트가 오기 전까지는 쓰기 배정에서 빼고, 클러스터 맵에 suspect 로 실어 읽기에서
 	// 뒤로 미룬다 — 하트비트 시간 초과(다운 판정)를 기다리지 않으려고. 대체(재복제)의 판단에는 쓰지 않는다. 저장하지 않는다.
 	SuspectedAt time.Time
 }
@@ -764,7 +764,7 @@ func (s *Service) Assign(size int64) (Assignment, error) {
 	return a, nil
 }
 
-// preferenceFor 는 size 바이트 blob 을 쓸 그룹 종류의 선호 순서다(spec 10.11절):
+// preferenceFor 는 size 바이트 blob 을 쓸 그룹 종류의 선호 순서다(spec 6.2절):
 //
 //	size < ECMinSize                  복제 → 소거 코드(좁은 부호부터)
 //	ECMinSize ≤ size < ECWideMinSize  소거 코드(좁은 부호부터) → 복제
@@ -807,7 +807,7 @@ func (s *Service) nextWritable(kind groupKind) *Group {
 type ClusterMap struct {
 	Groups []GroupView `json:"groups"`
 	Nodes  []NodeView  `json:"nodes"`
-	// Balance 는 구성원 자리의 쏠림이다(재균형의 판단 근거, spec 12절). API 는 읽지 않는다 — 운영·측정용
+	// Balance 는 구성원 자리의 쏠림이다(재균형의 판단 근거, spec 9절). API 는 읽지 않는다 — 운영·측정용
 	Balance BalanceView `json:"balance"`
 }
 

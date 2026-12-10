@@ -19,7 +19,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * 교재의 "데이터 라우팅 서비스"(spec/objstore-design.md 10.3절). 배치 서비스가 정한 그룹의 주 노드에 쓰고,
+ * 교재의 "데이터 라우팅 서비스"(spec/objstore-design.md 6.3절). 배치 서비스가 정한 그룹의 주 노드에 쓰고,
  * 읽기는 그룹의 동기화된 구성원 중 하나에서 하되 실패하면 다음 구성원으로 넘어간다. 소거 코드 그룹이면 구성원
  * 목록(조각 순서)을 함께 보내 받은 노드가 조각을 모으게 한다 — 인코딩·복원은 데이터 노드가 한다(10.9절).
  *
@@ -61,7 +61,7 @@ class ClusterBlobStore implements BlobStore {
             return nodes.putPrimary(target, content, length);
         } catch (NodeUnavailableException e) {
             if (!e.failedNodes().isEmpty()) {
-                // 다음 쓰기부터 그 그룹을 잠깐 피한다(그룹 쉼) — 노드 의심은 배치 서비스가 확인한 뒤에만(spec 13절)
+                // 다음 쓰기부터 그 그룹을 잠깐 피한다(그룹 쉼) — 노드 의심은 배치 서비스가 확인한 뒤에만(spec 8.2절)
                 placement.reportWriteFailure(target.group(), e.failedNodes());
             }
             map.refresh();
@@ -71,7 +71,7 @@ class ClusterBlobStore implements BlobStore {
 
     /**
      * 동기화된 구성원을 차례로 시도한다. 닿지 못한 구성원(연결 실패 — HTTP 로 실패를 답한 노드는 살아 있으므로 빼고)과
-     * 소거 코드 코디네이터가 알려 준 닿지 못한 조각 노드는 배치 서비스에 알린다(비동기, spec 13절). 읽기가 성공해도 알린다 —
+     * 소거 코드 코디네이터가 알려 준 닿지 못한 조각 노드는 배치 서비스에 알린다(비동기, spec 8.2절). 읽기가 성공해도 알린다 —
      * 이 요청은 버텼지만 다음 요청들이 같은 노드에 연결 제한(2초)을 기다리지 않게.
      */
     @Override

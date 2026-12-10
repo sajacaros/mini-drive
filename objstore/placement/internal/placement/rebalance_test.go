@@ -23,7 +23,7 @@ func (h *startCounter) Handle(_ context.Context, r slog.Record) error {
 func (h *startCounter) WithAttrs([]slog.Attr) slog.Handler { return h }
 func (h *startCounter) WithGroup(string) slog.Handler      { return h }
 
-// 3-6: 그룹 쏠림 재균형 = 계획된 대체(spec 12절).
+// 3-6: 그룹 쏠림 재균형 = 계획된 대체(spec 9절).
 
 var sixZones6 = [][2]string{{"dn1", "a"}, {"dn2", "b"}, {"dn3", "c"}, {"dn4", "d"}, {"dn5", "e"}, {"dn6", "f"}}
 

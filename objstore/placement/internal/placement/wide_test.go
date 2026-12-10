@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// 3-4: 그룹마다 부호(k+m)를 고른다 — 4+2 그룹과 8+4 그룹을 함께 둔다(spec 10.11절).
+// 3-4: 그룹마다 부호(k+m)를 고른다 — 4+2 그룹과 8+4 그룹을 함께 둔다(spec 6.2절).
 
 func fourteenZones() [][2]string {
 	var out [][2]string

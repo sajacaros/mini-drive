@@ -14,7 +14,7 @@ import (
 	"github.com/sajacaros/mini-drive/objstore/datanode/internal/store"
 )
 
-// ReplicasHeader 는 주 노드에 보내는 PUT 에 부 노드 주소(쉼표 구분)를 싣는다(spec 10.3절).
+// ReplicasHeader 는 주 노드에 보내는 PUT 에 부 노드 주소(쉼표 구분)를 싣는다(spec 6.3절).
 const ReplicasHeader = "X-Objstore-Replicas"
 
 // CRCHeader 는 사본 PUT 에 주 노드가 계산한 CRC32C 를 싣는다. 부 노드는 받은 본문과 대조한다.
@@ -35,7 +35,7 @@ func NewReplicator(token string) *Replicator {
 }
 
 // replicateAll 은 모든 부 노드에 병렬로 복제하고, 하나라도 실패하면 이미 성공한 부 노드의 사본을 지운다.
-// 주 노드 사본은 호출자가 지운다 — 모든 사본이 있어야 성공이다(강한 일관성, spec 10.3절).
+// 주 노드 사본은 호출자가 지운다 — 모든 사본이 있어야 성공이다(강한 일관성, spec 6.3절).
 // 실패하면 실패한 부 노드 주소도 돌려준다 — API 가 배치 서비스에 알려 그 노드가 든 그룹을 쓰기 배정에서 뺀다.
 func (rp *Replicator) replicateAll(ctx context.Context, st *store.Store, info store.BlobInfo, replicas []string) ([]string, error) {
 	var wg sync.WaitGroup

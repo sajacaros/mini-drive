@@ -31,7 +31,7 @@ type SyncInstruction struct {
 	ParityShards int      `json:"parity_shards,omitempty"`
 	Shard        int      `json:"shard,omitempty"`
 	Members      []string `json:"members,omitempty"`
-	// Move 면 계획된 대체(재균형, spec 12절)다. 그 자리의 옛 구성원(소거 코드면 Members[Shard], 복제면 Source)이
+	// Move 면 계획된 대체(재균형, spec 9절)다. 그 자리의 옛 구성원(소거 코드면 Members[Shard], 복제면 Source)이
 	// 살아 있으므로 소거 코드도 재구성(k 배 읽기)하지 않고 옛 구성원의 조각을 그대로 복사한다(1 배). 옛 구성원에
 	// 닿지 못하거나 다른 자리의 조각을 내주면 재구성으로 넘어간다.
 	Move bool `json:"move,omitempty"`
@@ -41,7 +41,7 @@ type SyncInstruction struct {
 
 func (in SyncInstruction) erasure() bool { return in.Scheme == "ec" }
 
-// Syncer 는 배치 서비스의 지시(재복제·옛 그룹 정리)를 수행한다(spec/objstore-design.md 10.4절).
+// Syncer 는 배치 서비스의 지시(재복제·옛 그룹 정리)를 수행한다(spec/objstore-design.md 8.4절).
 //
 // 재복제는 출처의 그룹 목록을 id 순으로 훑으며, 이미 같은 사본(크기·CRC)이 있는 blob 은 건너뛰고 나머지를 받아
 // 같은 id 로 저장한다(CRC 대조). 그래서 중간에 멈춰도 처음부터 다시 돌리면 이어서 채운다.
@@ -57,7 +57,7 @@ type Syncer struct {
 	moveRate *throttle
 	// stallTimeout 동안 본문이 한 바이트도 오지 않으면 그 요청을 끊는다(기본 10초)
 	stallTimeout time.Duration
-	// suspect 는 출처·조각 노드에 닿지 못하면 배치 서비스에 알린다(spec 13절) — 배치 서비스가 확인해 의심으로 표시하면
+	// suspect 는 출처·조각 노드에 닿지 못하면 배치 서비스에 알린다(spec 8.2절) — 배치 서비스가 확인해 의심으로 표시하면
 	// 다음 하트비트의 지시가 다른 출처로 바뀐다(다운 판정 15초를 기다리지 않는다). nil 이면 알리지 않는다
 	suspect *suspect.Reporter
 }
@@ -278,7 +278,7 @@ func (s *Syncer) sameCopy(id store.BlobID, b listedBlob) bool {
 	return err == nil && ok && have.Size == b.Size && have.CRC32C == b.CRC32C
 }
 
-// rebuildShard 는 다른 조각 k 개의 같은 구간을 읽어 자기 조각을 계산해 저장한다(spec 10.9·10.11절).
+// rebuildShard 는 다른 조각 k 개의 같은 구간을 읽어 자기 조각을 계산해 저장한다(spec 7.1·6.2절).
 // 조각 하나(S 바이트)를 위해 kS 를 읽는다 — 복제의 재복제(S 를 읽음)보다 4+2 는 네 배, 8+4 는 여덟 배 무겁다.
 func (s *Syncer) rebuildShard(ctx context.Context, in SyncInstruction, id store.BlobID, b listedBlob, st *syncStats) error {
 	if b.LogicalSize == nil {

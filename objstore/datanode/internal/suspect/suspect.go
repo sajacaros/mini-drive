@@ -1,4 +1,4 @@
-// Package suspect 는 데이터 노드가 닿지 못한 다른 노드를 배치 서비스에 알리는 일이다(spec/objstore-design.md 13절).
+// Package suspect 는 데이터 노드가 닿지 못한 다른 노드를 배치 서비스에 알리는 일이다(spec/objstore-design.md 8.2절).
 //
 // 코디네이터로서 조각을 모으다, 또는 재복제·옮기기에서 출처에 닿지 못하면 그 노드 주소를 POST /suspect 로 보낸다.
 // 배치 서비스는 직접 확인한 뒤 의심으로 표시하고, 클러스터 맵을 받는 API 는 그 노드를 읽기에서 뒤로 미룬다 —

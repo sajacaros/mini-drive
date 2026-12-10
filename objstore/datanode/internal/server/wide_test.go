@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-// 3-4: 부호는 요청의 X-Objstore-Code 로 온다(spec 10.11절).
+// 3-4: 부호는 요청의 X-Objstore-Code 로 온다(spec 6.2절).
 
 func ecGetCode(t *testing.T, via node, all []node, code, id, rng string) ([]byte, int) {
 	t.Helper()

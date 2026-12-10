@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// TestMeasureWriteVolumes 는 쓰기 볼륨 1개 대 N개의 동시 쓰기 처리량·p99 지연을 잰다(spec 3-5절 측정 표).
+// TestMeasureWriteVolumes 는 쓰기 볼륨 1개 대 N개의 동시 쓰기 처리량·p99 지연을 잰다(spec 3.2절 측정 표).
 // 평소에는 건너뛴다. tmpfs(/tmp)에서는 fsync 가 아무 일도 하지 않으므로 실제 디스크 위의 디렉터리를 준다.
 //
 //	DATANODE_MEASURE_DIR=$HOME/.cache/objstore-measure go test -run TestMeasureWriteVolumes -v -timeout 30m ./internal/store

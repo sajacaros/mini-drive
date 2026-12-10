@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// 그룹 쏠림 재균형 = 계획된 대체(spec/objstore-design.md 12절).
+// 그룹 쏠림 재균형 = 계획된 대체(spec/objstore-design.md 9절).
 //
 // 정의(살아 있는 노드만 센다):
 //

@@ -1,12 +1,12 @@
-// Package server 는 데이터 노드의 내부 HTTP API 다(spec/objstore-design.md 2.1절).
+// Package server 는 데이터 노드의 내부 HTTP API 다(spec/objstore-design.md 2.3절).
 //
 // 데이터 노드는 객체·버킷을 모르고 blob 만 안다. 호출자는 API 서비스와 다른 데이터 노드(복제·복구)다.
-// blob 은 복제 그룹에 속한다(?group=, 없으면 1 — 단일 노드 시절과 같은 그룹, spec 10.2절).
+// blob 은 복제 그룹에 속한다(?group=, 없으면 1 — 단일 노드 시절과 같은 그룹, spec 6.1절).
 //
 //	PUT    /blobs        주 노드로서 저장 → 201 {"blob_id","group","size","crc32c"}
 //	                     X-Objstore-Replicas 가 있으면 그 부 노드들에 같은 id 로 복제한 뒤 응답한다
 //	                     X-Objstore-Shards 가 있으면 X-Objstore-Code(k+m, 없으면 4+2)로 인코딩해 그 k+m 노드에
-//	                     조각을 흩는다(spec 10.9·10.11절)
+//	                     조각을 흩는다(spec 7.1·6.2절)
 //	PUT    /blobs/{id}   부 노드로서 사본 저장(X-Blob-Crc32c 와 대조). 같은 사본이 있으면 그대로 201.
 //	                     ?shard=&logical_size= 가 있으면 소거 코드 조각으로 저장
 //	GET    /blobs/{id}   조각이면 X-Objstore-Shards·X-Objstore-Code 로 조각을 모아(필요하면 복원해) 원래 바이트를 준다.
@@ -46,7 +46,7 @@ type Server struct {
 	log        *slog.Logger
 	replicator *Replicator
 	ec         *erasureIO
-	suspect    *suspect.Reporter // 닿지 못한 조각 노드를 배치 서비스에 알린다(spec 13절). nil 이면 알리지 않는다
+	suspect    *suspect.Reporter // 닿지 못한 조각 노드를 배치 서비스에 알린다(spec 8.2절). nil 이면 알리지 않는다
 }
 
 // Option 은 New 의 선택 설정이다.

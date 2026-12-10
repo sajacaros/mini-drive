@@ -8,7 +8,7 @@ import org.slf4j.LoggerFactory;
 
 /**
  * 클러스터 맵 캐시. 오래되면 다시 받고, 배치 서비스에 닿지 못하면 마지막 맵을 계속 쓴다 — 배치 서비스가 죽어도
- * 읽기는 계속된다(spec 10.1절).
+ * 읽기는 계속된다(spec 2.1절).
  */
 class ClusterMapCache {
 

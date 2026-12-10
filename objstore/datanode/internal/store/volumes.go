@@ -18,7 +18,7 @@ type volumeHandle struct {
 	retired bool
 }
 
-// volumeHandles 는 읽기용 볼륨 파일 핸들을 참조 수와 함께 관리한다(spec/objstore-design.md 9.2절).
+// volumeHandles 는 읽기용 볼륨 파일 핸들을 참조 수와 함께 관리한다(spec/objstore-design.md 5.2절).
 // 압축이 볼륨을 은퇴시켜도 그 파일을 읽는 요청이 모두 끝날 때까지 닫지도 지우지도 않는다.
 type volumeHandles struct {
 	dir  string

@@ -104,7 +104,7 @@ type CompactReport struct {
 // 기다리지 않게 한다.
 const compactBatchBytes = 32 << 20
 
-// Compact 는 쓰레기 비율이 minGarbageRatio 이상인 봉인 볼륨을 압축한다(spec/objstore-design.md 9.2절).
+// Compact 는 쓰레기 비율이 minGarbageRatio 이상인 봉인 볼륨을 압축한다(spec/objstore-design.md 5.2절).
 // 살아 있는 needle 을 쓰기 볼륨으로 옮기고 매핑만 바꾼 뒤 옛 볼륨을 은퇴시킨다. blob id 는 그대로다.
 func (s *Store) Compact(minGarbageRatio float64) (CompactReport, error) {
 	s.compactMu.Lock()

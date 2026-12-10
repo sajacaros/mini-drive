@@ -39,7 +39,7 @@ type Options struct {
 	MaxBlob int64
 	// MemSpool 이하 크기의 본문은 임시 파일 대신 메모리에 받는다. 기본 8 MiB.
 	MemSpool int64
-	// WriteVolumes 는 동시에 열어 두는 쓰기 볼륨 수(spec 3-5절). 기본: GOMAXPROCS ≤ 2 면 그 수, 아니면 ⌈log2 GOMAXPROCS⌉.
+	// WriteVolumes 는 동시에 열어 두는 쓰기 볼륨 수(spec 3.2절). 기본: GOMAXPROCS ≤ 2 면 그 수, 아니면 ⌈log2 GOMAXPROCS⌉.
 	WriteVolumes int
 	// SealSlack 보다 남은 공간이 적은 쓰기 볼륨은 "거의 찼다" — 다른 needle 에 자리가 필요할 때 봉인한다.
 	// 그 전까지는 들어가는 작은 needle 로 채운다. 기본 16 MiB(Mini Drive 파트 8 MiB 의 두 배), VolumeMax/4 이하.
@@ -145,17 +145,17 @@ CREATE INDEX IF NOT EXISTS blobs_volume ON blobs(volume_id);`
 
 // migrations 는 PRAGMA user_version 순서대로 한 번씩 적용한다. 이미 운영 중인 data.db 도 기동하면서 따라온다.
 var migrations = []string{
-	// 1: 스크러버가 체크섬 불일치를 발견한 시각. 손상된 blob 은 내주지 않는다(spec 9.5절).
+	// 1: 스크러버가 체크섬 불일치를 발견한 시각. 손상된 blob 은 내주지 않는다(spec 5.4절).
 	`ALTER TABLE blobs ADD COLUMN corrupt_at INTEGER`,
-	// 2·3: 복제 그룹(spec 10.2절)과 needle 형식. 그 전 데이터는 그룹 1·형식 v1 이다.
+	// 2·3: 복제 그룹(spec 6.1절)과 needle 형식. 그 전 데이터는 그룹 1·형식 v1 이다.
 	`ALTER TABLE blobs ADD COLUMN group_id INTEGER NOT NULL DEFAULT 1`,
 	`ALTER TABLE blobs ADD COLUMN format INTEGER NOT NULL DEFAULT 1`,
 	// 4: 그룹별 목록(쓰레기 수집·복구)
 	`CREATE INDEX IF NOT EXISTS blobs_group ON blobs(group_id, blob_id)`,
-	// 5·6: 소거 코드 조각(spec 10.9절). 조각이면 조각 번호와 원래 blob 크기, 통째 blob 이면 NULL
+	// 5·6: 소거 코드 조각(spec 7.1절). 조각이면 조각 번호와 원래 blob 크기, 통째 blob 이면 NULL
 	`ALTER TABLE blobs ADD COLUMN shard_index INTEGER`,
 	`ALTER TABLE blobs ADD COLUMN logical_size INTEGER`,
-	// 7·8: 조각의 부호 k+m(spec 3-5절). 3-4 부터 그룹마다 부호가 달라 노드가 조각 번호만으로는 부호를 알 수 없다.
+	// 7·8: 조각의 부호 k+m(spec 3.4절). 3-4 부터 그룹마다 부호가 달라 노드가 조각 번호만으로는 부호를 알 수 없다.
 	// 이미 있는 조각 행은 NULL(모름)로 둔다 — 3-4 이후 데이터에는 8+4 조각도 있어 4+2 로 채우면 틀린 값이 된다.
 	// 부호는 그룹(배치 서비스)이 원본이고, 노드가 읽고 재구성할 때도 요청·지시의 부호를 쓴다. 이 열은 매핑을 잃었을 때
 	// 되살릴 정보와 진단용이다.
@@ -560,7 +560,7 @@ func (s *Store) Lookup(id BlobID) (BlobMeta, bool, error) {
 }
 
 // DropGroup 은 그룹의 모든 blob 에 삭제 표시를 한다. 이 노드가 그 그룹의 구성원에서 대체된 뒤에 쓴다
-// (spec 10.4절). 표시한 수를 돌려준다.
+// (spec 8.4절). 표시한 수를 돌려준다.
 //
 // 공간은 압축이 회수하는데, 압축은 봉인된 볼륨만 다룬다. 그룹 하나는 한꺼번에 생긴 큰 쓰레기이므로 쓰기 볼륨에
 // 지운 사본이 있으면 지금 봉인해 다음 압축이 회수하게 한다(안 그러면 쓰기 볼륨이 찰 때까지 남는다).

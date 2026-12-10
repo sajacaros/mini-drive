@@ -35,7 +35,7 @@ import software.amazon.awssdk.services.s3.model.ObjectVersion;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.S3Object;
 
-/** 버전 관리(spec 9.6절)를 실제 S3 클라이언트로 끝까지 따라간다. 버킷마다 테스트 하나. */
+/** 버전 관리(spec 4.3절)를 실제 S3 클라이언트로 끝까지 따라간다. 버킷마다 테스트 하나. */
 @SpringBootTest(
         webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
         properties = {

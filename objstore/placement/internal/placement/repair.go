@@ -4,7 +4,7 @@ import (
 	"time"
 )
 
-// 장애 복구(spec/objstore-design.md 10.4절, 교재 9장 "장애 처리").
+// 장애 복구(spec/objstore-design.md 8.4절, 교재 9장 "장애 처리").
 //
 //  1. 대체: ReplaceAfter 넘게 다운인 구성원을 그룹에 없는 건강한 노드로 바꾼다. 새 구성원은 Syncing 이다.
 //  2. 재복제: Syncing 구성원에게 하트비트 응답으로 "이 그룹을 이 출처에서 채워라"를 보낸다. 다 채웠다고 알리면 InSync.
@@ -22,7 +22,7 @@ type SyncInstruction struct {
 	ParityShards int      `json:"parity_shards,omitempty"`
 	Shard        int      `json:"shard,omitempty"`
 	Members      []string `json:"members,omitempty"`
-	// Move 면 계획된 대체(재균형, spec 12절)다: 그 자리의 옛 구성원(Members[Shard], 복제면 Source)이 살아 있으므로
+	// Move 면 계획된 대체(재균형, spec 9절)다: 그 자리의 옛 구성원(Members[Shard], 복제면 Source)이 살아 있으므로
 	// 소거 코드도 재구성하지 않고 옛 구성원의 조각을 그대로 복사한다. 옛 구성원에 닿지 못하면 재구성으로 넘어간다.
 	Move bool `json:"move,omitempty"`
 	// RateBytesPerSec 는 옮기는 복사의 초당 바이트 상한이다(0 이면 무제한). Move 일 때만

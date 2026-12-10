@@ -1,4 +1,4 @@
-// Package cluster 는 데이터 노드가 배치 서비스(placement)와 나누는 일이다(spec/objstore-design.md 10.4절).
+// Package cluster 는 데이터 노드가 배치 서비스(placement)와 나누는 일이다(spec/objstore-design.md 8.4절).
 package cluster
 
 import (

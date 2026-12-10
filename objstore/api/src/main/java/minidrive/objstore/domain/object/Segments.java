@@ -4,7 +4,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * 객체 데이터를 이루는 세그먼트 목록(spec/objstore-design.md 3.3절).
+ * 객체 데이터를 이루는 세그먼트 목록(spec/objstore-design.md 4.2절).
  *
  * <p>바이트를 옮기지 않고 목록만 다루므로 멀티파트 완료·복사·범위 읽기가 메타데이터 조작이 된다.
  */

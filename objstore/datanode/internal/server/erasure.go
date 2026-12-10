@@ -15,13 +15,13 @@ import (
 	"github.com/sajacaros/mini-drive/objstore/datanode/internal/store"
 )
 
-// ShardsHeader 는 소거 코드 그룹의 구성원 주소를 조각 순서로(쉼표 구분) 싣는다(spec 10.9절).
+// ShardsHeader 는 소거 코드 그룹의 구성원 주소를 조각 순서로(쉼표 구분) 싣는다(spec 7.1절).
 // 주 노드에 보내는 PUT 이면 그 순서로 조각을 흩고, GET 이면 받은 노드가 조각을 모아(필요하면 복원해) 준다.
-// 그룹의 부호는 ecio.CodeHeader("k+m", 없으면 4+2)로 함께 온다(spec 10.11절).
+// 그룹의 부호는 ecio.CodeHeader("k+m", 없으면 4+2)로 함께 온다(spec 6.2절).
 const ShardsHeader = "X-Objstore-Shards"
 
 // UnreachableHeader 는 코디네이터가 조각을 모으며 닿지 못한 노드 주소(쉼표 구분)다. 복원해 200 을 줄 때도 싣는다 —
-// API 는 이것을 보고 클러스터 맵을 새로 받아, 다음 요청부터 그 조각을 닿지 않는 조각으로 힌트한다(spec 13절).
+// API 는 이것을 보고 클러스터 맵을 새로 받아, 다음 요청부터 그 조각을 닿지 않는 조각으로 힌트한다(spec 8.2절).
 const UnreachableHeader = "X-Objstore-Unreachable"
 
 // CodeHeader 는 소거 코드 그룹의 부호 "k+m" 이다.

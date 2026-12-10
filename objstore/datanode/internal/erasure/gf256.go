@@ -1,4 +1,4 @@
-// Package erasure 는 리드-솔로몬 소거 코드다(spec/objstore-design.md 10.9절, 교재 9장 "소거 코드").
+// Package erasure 는 리드-솔로몬 소거 코드다(spec/objstore-design.md 7.1절, 교재 9장 "소거 코드").
 //
 // GF(2⁸) 위에서 k 개 데이터 조각으로 m 개 패리티 조각을 만들고, k+m 개 중 아무 k 개로 원래 데이터를
 // 복원한다. 부호 행렬은 [I_k; C] 꼴이고 C 는 코시 행렬이다 — 코시 행렬은 모든 정사각 부분행렬이 가역이라
