@@ -1,7 +1,10 @@
 package minidrive.objstore.adapter.out.cluster;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import java.io.FilterInputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.List;
@@ -65,6 +68,7 @@ class DataNodeClient {
     BlobStore.PutResult putPrimary(PlacementClient.Assignment target, InputStream content, long length) {
         String primary = target.primary();
         int group = target.group();
+        SourceTrackingInputStream source = new SourceTrackingInputStream(content);
         PutResponse response;
         try {
             response = client.put()
@@ -79,7 +83,7 @@ class DataNodeClient {
                     })
                     .contentType(MediaType.APPLICATION_OCTET_STREAM)
                     .contentLength(length)
-                    .body(out -> content.transferTo(out))
+                    .body(source::copyTo)
                     .exchange((request, reply) -> {
                         int status = reply.getStatusCode().value();
                         if (status == 201) {
@@ -92,9 +96,19 @@ class DataNodeClient {
                             throw new NodeUnavailableException(primary + ": " + (failure == null ? "복제 실패" : failure.error()),
                                     null, failed);
                         }
+                        if (status == 413) {
+                            // 데이터 노드는 검증 상한(VerifyMax)보다 큰 새 blob 을 거절한다(spec 4.4절). API 스트라이프 크기가
+                            // 그보다 크다는 뜻 — 다시 시도해도 같으므로 503 이 아니라 설정 오류(500)로 드러낸다
+                            throw new IllegalStateException(primary + ": 데이터 노드가 " + length
+                                    + " 바이트 blob 을 거절했다(413) — OBJSTORE_STRIPE_SIZE 가 데이터 노드 검증 상한보다 크다");
+                        }
                         throw new NodeUnavailableException(primary + ": 쓰기 실패 " + status, null);
                     });
         } catch (RestClientException e) {
+            if (source.failed()) {
+                // 클라이언트 본문을 읽다 실패했다(클라이언트가 끊었다) — 노드 탓이 아니므로 쓰기 실패로 알리지 않는다
+                throw new NodeUnavailableException(primary + ": 클라이언트 본문을 읽지 못했다", e);
+            }
             throw new NodeUnavailableException(primary + ": 쓰기 실패", e, List.of(primary));
         }
         if (response == null || response.size() != length || response.group() != group) {
@@ -103,6 +117,48 @@ class DataNodeClient {
         // 데이터 노드가 받은 바이트의 CRC32C(복제는 주 노드 needle 의 CRC, 소거 코드는 주 노드가 받아 둔 원본의 CRC)
         return new BlobStore.PutResult(new BlobId(group, UUID.fromString(response.blobId())),
                 response.crc32c() == null ? OptionalLong.empty() : OptionalLong.of(response.crc32c()));
+    }
+
+    /** 보낼 본문을 읽다 난 오류인지 기억한다 — 노드로 보내는 쪽 오류와 가리려고. */
+    private static final class SourceTrackingInputStream extends FilterInputStream {
+        private boolean failed;
+
+        SourceTrackingInputStream(InputStream in) {
+            super(in);
+        }
+
+        boolean failed() {
+            return failed;
+        }
+
+        /** 끝까지 out 으로 옮긴다. transferTo 는 FilterInputStream 이 아래 스트림에 넘길 수 있어 직접 돈다. */
+        void copyTo(OutputStream out) throws IOException {
+            byte[] buffer = new byte[64 * 1024];
+            int n;
+            while ((n = read(buffer, 0, buffer.length)) >= 0) {
+                out.write(buffer, 0, n);
+            }
+        }
+
+        @Override
+        public int read() throws IOException {
+            try {
+                return super.read();
+            } catch (IOException | RuntimeException e) {
+                failed = true;
+                throw e;
+            }
+        }
+
+        @Override
+        public int read(byte[] buffer, int offset, int length) throws IOException {
+            try {
+                return super.read(buffer, offset, length);
+            } catch (IOException | RuntimeException e) {
+                failed = true;
+                throw e;
+            }
+        }
     }
 
     /** @param shards 소거 코드 그룹이면 조각 경로. 받은 노드가 조각을 모아(필요하면 복원해) 준다. */
