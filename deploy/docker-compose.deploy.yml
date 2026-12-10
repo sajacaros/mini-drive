@@ -265,6 +265,11 @@ services:
       # EC_MIN_SIZE 미만은 복제, EC_WIDE_MIN_SIZE 이상은 8+4, 그 사이는 4+2. 원하는 부호가 안 되면 다른 부호, 그다음 복제
       PLACEMENT_EC_MIN_SIZE: ${PLACEMENT_EC_MIN_SIZE:-1048576}
       PLACEMENT_EC_WIDE_MIN_SIZE: ${PLACEMENT_EC_WIDE_MIN_SIZE:-4194304}
+      # 그룹 쏠림 재균형(spec 12절) — 한 번에 한 자리씩 덜 쓰인 노드로 옮긴다(계획된 대체). off 로 끈다
+      PLACEMENT_REBALANCE: ${PLACEMENT_REBALANCE:-on}
+      PLACEMENT_REBALANCE_INTERVAL: ${PLACEMENT_REBALANCE_INTERVAL:-30s}
+      PLACEMENT_REBALANCE_DRAIN: ${PLACEMENT_REBALANCE_DRAIN:-30s}
+      PLACEMENT_REBALANCE_RATE: ${PLACEMENT_REBALANCE_RATE:-33554432}
     volumes:
       - objstore_placement:/data
     healthcheck:

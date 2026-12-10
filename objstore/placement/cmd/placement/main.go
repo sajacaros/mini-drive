@@ -17,6 +17,10 @@
 //	PLACEMENT_EC_GROUPS       (옛 설정) PLACEMENT_EC_PROFILES 가 비어 있을 때만 "4+2:N" 으로 읽는다
 //	PLACEMENT_EC_MIN_SIZE     이 크기 이상의 blob 은 소거 코드 그룹에 쓴다, 기본 1048576
 //	PLACEMENT_EC_WIDE_MIN_SIZE 이 크기 이상의 blob 은 가장 넓은 부호(8+4)부터 고른다, 기본 4194304
+//	PLACEMENT_REBALANCE       on | off — 쏠린 그룹의 구성원을 덜 쓰인 노드로 옮긴다(계획된 대체, spec 12절), 기본 on
+//	PLACEMENT_REBALANCE_INTERVAL 옮길 것을 찾는 주기, 기본 30s
+//	PLACEMENT_REBALANCE_DRAIN 옮기기를 정한 뒤 복사를 시작하기까지 기다림(진행 중인 쓰기가 끝나게), 기본 30s
+//	PLACEMENT_REBALANCE_RATE  옮기는 복사의 초당 바이트 상한(데이터 노드가 지킨다), 기본 33554432(32 MiB/s), -1 이면 무제한
 package main
 
 import (
@@ -103,6 +107,22 @@ func serve(log *slog.Logger) error {
 	if cfg.ECWideMinSize, err = strconv.ParseInt(env("PLACEMENT_EC_WIDE_MIN_SIZE", "4194304"), 10, 64); err != nil {
 		return fmt.Errorf("PLACEMENT_EC_WIDE_MIN_SIZE: %w", err)
 	}
+	switch v := env("PLACEMENT_REBALANCE", "on"); v {
+	case "on", "true", "1":
+		cfg.Rebalance = true
+	case "off", "false", "0":
+	default:
+		return fmt.Errorf("PLACEMENT_REBALANCE: on 또는 off 여야 한다(%q)", v)
+	}
+	if cfg.RebalanceInterval, err = time.ParseDuration(env("PLACEMENT_REBALANCE_INTERVAL", "30s")); err != nil {
+		return fmt.Errorf("PLACEMENT_REBALANCE_INTERVAL: %w", err)
+	}
+	if cfg.RebalanceDrain, err = time.ParseDuration(env("PLACEMENT_REBALANCE_DRAIN", "30s")); err != nil {
+		return fmt.Errorf("PLACEMENT_REBALANCE_DRAIN: %w", err)
+	}
+	if cfg.RebalanceRate, err = strconv.ParseInt(env("PLACEMENT_REBALANCE_RATE", "33554432"), 10, 64); err != nil {
+		return fmt.Errorf("PLACEMENT_REBALANCE_RATE: %w", err)
+	}
 	dir := env("PLACEMENT_DATA_DIR", "/data")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -134,7 +154,9 @@ func serve(log *slog.Logger) error {
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
 	log.Info("placement 기동", "addr", srv.Addr, "replicas", cfg.Replicas, "groups", cfg.DesiredGroups,
-		"ec_profiles", profiles, "ec_min_size", cfg.ECMinSize, "ec_wide_min_size", cfg.ECWideMinSize)
+		"ec_profiles", profiles, "ec_min_size", cfg.ECMinSize, "ec_wide_min_size", cfg.ECWideMinSize,
+		"rebalance", cfg.Rebalance, "rebalance_interval", cfg.RebalanceInterval.String(),
+		"rebalance_drain", cfg.RebalanceDrain.String(), "rebalance_rate", cfg.RebalanceRate)
 	select {
 	case err := <-errc:
 		return err
