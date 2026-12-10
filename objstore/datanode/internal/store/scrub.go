@@ -37,19 +37,19 @@ func (s *Store) Scrub(bytesPerSecond int64) (ScrubReport, error) {
 			return rep, nil
 		}
 		for _, id := range ids {
-			size, ok, err := s.verifyNeedle(id)
+			v, err := s.verifyNeedle(id)
 			if err != nil {
 				return rep, err
 			}
 			rep.Checked++
-			rep.Bytes += size
-			if !ok {
-				rep.NewCorrupt++
-				s.dbw.Lock()
-				_, err := s.db.Exec(`UPDATE blobs SET corrupt_at = ? WHERE blob_id = ?`, time.Now().UnixMilli(), id.String())
-				s.dbw.Unlock()
+			rep.Bytes += v.size
+			if !v.ok {
+				marked, err := s.markCorrupt(id, v.group, v.volume, v.needleStart)
 				if err != nil {
 					return rep, err
+				}
+				if marked {
+					rep.NewCorrupt++
 				}
 			}
 			throttle(started, rep.Bytes, bytesPerSecond)
@@ -80,44 +80,57 @@ func (s *Store) scrubBatch(after string) ([]BlobID, error) {
 	return ids, rows.Err()
 }
 
+// needleCheck 는 needle 하나를 검사한 결과다. 손상이면 그 needle 의 위치에 표시한다(그 사이 압축이 옮겼으면 표시하지 않는다).
+type needleCheck struct {
+	size        int64
+	ok          bool
+	group       uint32
+	volume      uint32
+	needleStart int64
+}
+
 // verifyNeedle 은 needle 하나를 통째로 읽어 온전한지 본다. 그 사이 지워졌으면 온전한 것으로 친다.
-func (s *Store) verifyNeedle(id BlobID) (int64, bool, error) {
+func (s *Store) verifyNeedle(id BlobID) (needleCheck, error) {
 	b, err := s.Get(id)
 	if errors.Is(err, ErrNotFound) || errors.Is(err, ErrCorruptBlob) {
-		return 0, true, nil
+		return needleCheck{ok: true}, nil
 	}
 	if err != nil {
-		return 0, false, fmt.Errorf("blob %s: %w", id, err)
+		return needleCheck{}, fmt.Errorf("blob %s: %w", id, err)
 	}
 	defer b.Close()
 	f := b.volume.f
 	needleStart := b.start - headerSize(b.format)
+	c := needleCheck{size: b.Size, group: b.Group, volume: b.volume.id, needleStart: needleStart}
 
 	header := make([]byte, headerSize(b.format))
 	if ok, err := readFull(f, header, needleStart); !ok || err != nil {
-		return b.Size, ok, err
+		c.ok = ok
+		return c, err
 	}
 	h, err := decodeHeader(header)
 	if err != nil || h.format != b.format || h.id != id || h.length != b.Size || h.group != b.Group {
-		return b.Size, false, nil
+		return c, nil
 	}
 	if h.format >= formatV3 && !sameShard(h.shard, b.Shard) {
-		return b.Size, false, nil // 헤더의 조각 정보가 매핑과 다르다
+		return c, nil // 헤더의 조각 정보가 매핑과 다르다
 	}
 	sum := crc32.New(crcTable)
 	n, err := io.Copy(sum, b.Range(0, b.Size))
 	if err != nil {
-		return b.Size, false, fmt.Errorf("blob %s 읽기: %w", id, err)
+		return c, fmt.Errorf("blob %s 읽기: %w", id, err)
 	}
 	if n != b.Size {
-		return b.Size, false, nil // 파일이 잘렸다
+		return c, nil // 파일이 잘렸다
 	}
 	footer := make([]byte, needleFooterSize)
 	if ok, err := readFull(f, footer, b.start+b.Size); !ok || err != nil {
-		return b.Size, ok, err
+		c.ok = ok
+		return c, err
 	}
 	stored := binary.BigEndian.Uint32(footer)
-	return b.Size, stored == b.CRC32C && sum.Sum32() == b.CRC32C, nil
+	c.ok = stored == b.CRC32C && sum.Sum32() == b.CRC32C
+	return c, nil
 }
 
 // readFull 은 off 에서 len(buf) 를 읽는다. 파일이 짧으면 손상(false), 그 밖의 I/O 오류는 그대로 올린다 —

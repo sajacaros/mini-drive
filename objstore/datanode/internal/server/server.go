@@ -85,6 +85,18 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// CorruptHeader 는 "이 노드의 사본(조각)이 손상됐다"는 응답 표시다(500 과 함께). 노드는 살아 있고 다른 사본은 성할 수
+// 있으므로, 읽는 쪽은 이 노드를 의심하지 않고 다음 구성원(복제)·다른 조각(소거 코드)으로 넘어간다(spec 2.3·3.5절).
+const CorruptHeader = ecio.CorruptHeader
+
+// writeCorrupt 는 손상된 사본이라고 답한다. 본문 code 도 "corrupt" 다.
+func writeCorrupt(w http.ResponseWriter) {
+	w.Header().Set(CorruptHeader, "1")
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusInternalServerError)
+	json.NewEncoder(w).Encode(map[string]string{"error": "손상된 blob 이다(체크섬 불일치)", "code": "corrupt"})
+}
+
 func writeError(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -231,8 +243,8 @@ func (s *Server) lookup(w http.ResponseWriter, r *http.Request) (*store.Blob, bo
 		return nil, false
 	}
 	if errors.Is(err, store.ErrCorruptBlob) {
-		s.log.Error("손상된 blob 읽기 요청", "blob", id.String())
-		writeError(w, http.StatusInternalServerError, "손상된 blob 이다")
+		s.log.Warn("손상 표시된 blob 읽기 요청 — 다른 사본에서 읽어야 한다", "blob", id.String())
+		writeCorrupt(w)
 		return nil, false
 	}
 	if err != nil {
@@ -267,6 +279,26 @@ func (s *Server) get(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusRequestedRangeNotSatisfiable, err.Error())
 		return
 	}
+	// 작은 blob 은 헤더를 보내기 전에 통째로 검증한다(spec 3.5절). Range 요청이어도 전체를 맞춰 보고 잘라 준다 — 손상이면
+	// 바이트를 한 개도 보내지 않고 "손상"으로 답해 읽는 쪽이 다른 사본·조각으로 넘어가게 한다. HEAD 는 본문이 없어 건너뛴다.
+	var verified []byte
+	if r.Method != http.MethodHead && b.Verifiable() {
+		verified, err = b.ReadVerified(start, end)
+		if errors.Is(err, store.ErrChecksum) {
+			s.log.Error("체크섬 불일치 — 손상 표시하고 거절한다(읽는 쪽은 다른 사본으로)", "blob", b.ID.String(),
+				"size", b.Size, "range", fmt.Sprintf("%d-%d", start, end))
+			for _, k := range []string{"Accept-Ranges", "X-Blob-Crc32c", ecio.ShardIndexHeader} {
+				h.Del(k)
+			}
+			writeCorrupt(w)
+			return
+		}
+		if err != nil {
+			s.log.Error("blob 읽기 실패", "blob", b.ID.String(), "err", err)
+			writeError(w, http.StatusInternalServerError, "읽기 실패")
+			return
+		}
+	}
 	h.Set("Content-Length", strconv.FormatInt(end-start, 10))
 	status := http.StatusOK
 	if partial {
@@ -278,13 +310,18 @@ func (s *Server) get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 전체를 읽을 때만 체크섬을 검증한다. 헤더는 이미 나갔으므로, 손상이 드러나면 연결을 끊어
-	// 클라이언트가 온전한 응답으로 착각하지 않게 한다(Content-Length 만큼 오지 않음).
+	if verified != nil {
+		w.Write(verified)
+		return
+	}
+	// 큰 blob(VerifyMax 초과)은 흘려보내며, 처음부터 끝까지 읽을 때만 끝에서 체크섬을 검증한다(API 는 언제나 Range 로
+	// 읽으므로 "전체"는 범위가 blob 전체를 덮는 경우다). 헤더는 이미 나갔으므로 손상이 드러나면 연결을 끊어 클라이언트가
+	// 온전한 응답으로 착각하지 않게 한다(Content-Length 만큼 오지 않음). 부분 읽기의 손상은 스크러버(5.4절)가 잡는다.
 	var body io.Reader
-	if partial {
-		body = b.Range(start, end)
-	} else {
+	if start == 0 && end == b.Size {
 		body = b.Verified()
+	} else {
+		body = b.Range(start, end)
 	}
 	if _, err := io.Copy(w, body); err != nil {
 		if errors.Is(err, store.ErrChecksum) {

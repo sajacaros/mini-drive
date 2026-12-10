@@ -44,6 +44,12 @@ type Options struct {
 	// SealSlack 보다 남은 공간이 적은 쓰기 볼륨은 "거의 찼다" — 다른 needle 에 자리가 필요할 때 봉인한다.
 	// 그 전까지는 들어가는 작은 needle 로 채운다. 기본 16 MiB(Mini Drive 파트 8 MiB 의 두 배), VolumeMax/4 이하.
 	SealSlack int64
+	// VerifyMax 이하의 blob 은 읽을 때 통째로 메모리에 읽어 CRC 를 확인한 뒤에 내준다(spec 3.5절). 기본 16 MiB —
+	// Mini Drive 의 가장 큰 세그먼트(boto3 관리형 파트·단일 PUT 10 MiB)가 소거 코드를 못 쓰고 복제로 폴백해도 들어간다.
+	// 소거 코드 조각은 그 1/k 라 훨씬 작다.
+	VerifyMax int64
+	// SealChecksumRate 는 봉인할 때 볼륨 파일 체크섬을 계산하는 읽기의 초당 바이트 상한이다(0 이면 제한 없음, spec 5.4절).
+	SealChecksumRate int64
 }
 
 func (o *Options) fill() {
@@ -61,6 +67,9 @@ func (o *Options) fill() {
 	}
 	if o.SealSlack <= 0 {
 		o.SealSlack = min(16<<20, o.VolumeMax/4)
+	}
+	if o.VerifyMax <= 0 {
+		o.VerifyMax = 16 << 20
 	}
 }
 
@@ -100,6 +109,15 @@ type Store struct {
 
 	// compactMu 는 압축이 한 번에 하나만 돌게 한다(주기 실행과 수동 실행이 겹치지 않게).
 	compactMu sync.Mutex
+
+	// onCorrupt 는 needle 에 손상 표시를 새로 적을 때 부른다(verify.go). 성한 사본으로 고치는 일을 깨운다.
+	hookMu    sync.Mutex
+	onCorrupt func(id BlobID, group uint32)
+
+	// bg 는 봉인 체크섬 같은 뒤쪽 작업이다. Close 는 closing 을 닫아 멈추게 하고 끝나길 기다린다.
+	bg        sync.WaitGroup
+	closing   chan struct{}
+	closeOnce sync.Once
 }
 
 func volumePath(dir string, id uint32) string {
@@ -234,7 +252,7 @@ func Open(dir string, opts Options) (*Store, OpenReport, error) {
 	if err != nil {
 		return nil, rep, err
 	}
-	s := &Store{dir: dir, opts: opts, db: db, handles: newVolumeHandles(dir)}
+	s := &Store{dir: dir, opts: opts, db: db, handles: newVolumeHandles(dir), closing: make(chan struct{})}
 	if err := s.openWriteVolumes(&rep); err != nil {
 		s.Close()
 		return nil, rep, err
@@ -274,6 +292,8 @@ func (s *Store) removeOrphanVolumeFiles() error {
 func (s *Store) Close() error {
 	var errs []error
 	errs = append(errs, s.closePool())
+	s.closeOnce.Do(func() { close(s.closing) })
+	s.bg.Wait()
 	errs = append(errs, s.handles.closeAll())
 	errs = append(errs, s.db.Close())
 	return errors.Join(errs...)
@@ -366,8 +386,10 @@ func (s *Store) Put(group uint32, r io.Reader, size int64) (BlobInfo, error) {
 func (s *Store) PutWithID(group uint32, id BlobID, r io.Reader, size int64, expectedCRC *uint32, shard *Shard) (BlobInfo, error) {
 	var length int64
 	var crc uint32
-	err := s.db.QueryRow(`SELECT length, crc32c FROM blobs WHERE blob_id = ? AND deleted_at IS NULL`, id.String()).
-		Scan(&length, &crc)
+	// 손상 표시된 사본은 없는 것으로 친다 — 성한 사본을 받아 그 자리를 바꾸는 것이 곧 수리다(INSERT OR REPLACE 가
+	// corrupt_at 을 지운 새 행을 쓰고, 옛 needle 은 쓰레기로 남아 압축이 회수한다).
+	err := s.db.QueryRow(`SELECT length, crc32c FROM blobs WHERE blob_id = ? AND deleted_at IS NULL AND corrupt_at IS NULL`,
+		id.String()).Scan(&length, &crc)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return s.put(group, id, r, size, expectedCRC, shard)
@@ -520,26 +542,25 @@ func (b *Blob) Close() {
 	b.closed.Do(func() { b.store.handles.release(b.volume) })
 }
 
-// Range 는 [start, end) 바이트를 읽는 Reader 다. 체크섬은 검증하지 않는다.
+// Range 는 [start, end) 바이트를 읽는 Reader 다. 체크섬은 검증하지 않는다(검증은 ReadVerified·Verified, verify.go).
 func (b *Blob) Range(start, end int64) io.Reader {
 	return io.NewSectionReader(b.volume.f, b.start+start, end-start)
 }
 
-// Verified 는 blob 전체를 읽으면서 끝에서 체크섬을 검증한다. 맞지 않으면 마지막 Read 가 ErrChecksum.
-func (b *Blob) Verified() io.Reader {
-	return &crcReader{r: b.Range(0, b.Size), h: crc32.New(crcTable), want: b.CRC32C}
-}
-
 type crcReader struct {
-	r    io.Reader
-	h    hash.Hash32
-	want uint32
+	r          io.Reader
+	h          hash.Hash32
+	want       uint32
+	onMismatch func()
 }
 
 func (c *crcReader) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
 	c.h.Write(p[:n])
 	if errors.Is(err, io.EOF) && c.h.Sum32() != c.want {
+		if c.onMismatch != nil {
+			c.onMismatch()
+		}
 		return n, ErrChecksum
 	}
 	return n, err

@@ -1,8 +1,10 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -317,6 +319,20 @@ func (s *Server) localShard(id store.BlobID) ecio.Fetcher {
 		if b.Shard == nil || b.Shard.Index != shard {
 			b.Close()
 			return nil, fmt.Errorf("조각 %d 를 기대했는데 이 노드의 조각은 %+v 다", shard, b.Shard)
+		}
+		if b.Verifiable() {
+			// 원격 조각과 같은 규칙: 통째로 검증한 뒤 잘라 준다. 손상이면 오류 — ReadShard·Reconstruct 가 닿지 않는 조각처럼
+			// 건너뛰고 다른 k 조각으로 복원한다(교재 그림 19: 다르면 다른 장애 도메인에서 다시 읽는다)
+			data, err := b.ReadVerified(start, end)
+			b.Close()
+			if errors.Is(err, store.ErrChecksum) {
+				s.log.Error("이 노드의 조각이 손상됐다 — 다른 조각으로 복원한다", "blob", id.String(), "shard", shard)
+				return nil, fmt.Errorf("조각 %d: %w", shard, ecio.ErrCorruptShard)
+			}
+			if err != nil {
+				return nil, err
+			}
+			return io.NopCloser(bytes.NewReader(data)), nil
 		}
 		return readCloser{Reader: b.Range(start, end), close: b.Close}, nil
 	}

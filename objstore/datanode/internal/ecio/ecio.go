@@ -24,6 +24,13 @@ const RawHeader = "X-Objstore-Raw"
 // 구성원 자리가 바뀌었는데 노드에 다른 자리의 조각이 남아 있으면, 번호 없이 이어 붙이면 틀린 바이트를 200 으로 준다.
 const ShardIndexHeader = "X-Objstore-Shard-Index"
 
+// CorruptHeader 는 데이터 노드가 "내 사본(조각)이 손상됐다"고 답할 때(500) 붙이는 표시다(spec 3.5절). 그 조각은
+// 닿지 않는 조각과 똑같이 다룬다 — 다른 k 조각으로 복원한다. 노드는 살아 있으므로 의심으로 알리지는 않는다.
+const CorruptHeader = "X-Objstore-Corrupt"
+
+// ErrCorruptShard 는 조각 주인이 자기 조각이 손상됐다고 답했다는 오류다.
+var ErrCorruptShard = errors.New("조각이 손상됐다(체크섬 불일치)")
+
 // Fetcher 는 조각 shard 의 [start, end) 를 여는 함수다(로컬이거나 원격). 닿지 못하면 오류.
 type Fetcher func(ctx context.Context, shard int, start, end int64) (io.ReadCloser, error)
 
@@ -184,6 +191,9 @@ func RemoteFetcher(client *http.Client, token, blobID string, urls []string, sel
 		}
 		if res.StatusCode != http.StatusPartialContent && res.StatusCode != http.StatusOK {
 			res.Body.Close()
+			if res.Header.Get(CorruptHeader) != "" {
+				return nil, fmt.Errorf("%s: 조각 %d: %w", urls[shard], shard, ErrCorruptShard)
+			}
 			return nil, fmt.Errorf("%s: 조각 %d 읽기 %d", urls[shard], shard, res.StatusCode)
 		}
 		if got := res.Header.Get(ShardIndexHeader); got != strconv.Itoa(shard) {
