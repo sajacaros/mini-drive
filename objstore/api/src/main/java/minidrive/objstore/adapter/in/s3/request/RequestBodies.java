@@ -12,7 +12,9 @@ import minidrive.objstore.adapter.in.s3.auth.PayloadSignature;
 import minidrive.objstore.adapter.in.s3.error.S3ErrorCode;
 import minidrive.objstore.adapter.in.s3.error.S3Exception;
 import minidrive.objstore.application.port.in.BodyStream;
+import minidrive.objstore.domain.object.ChecksumAlgorithm;
 import minidrive.objstore.domain.object.ETag;
+import minidrive.objstore.domain.object.ObjectChecksum;
 
 /** 요청 본문을 유스케이스가 받는 형태로 바꾼다. 본문 무결성 기대값(Content-MD5·서명 해시)을 함께 싣는다. */
 public final class RequestBodies {
@@ -28,7 +30,7 @@ public final class RequestBodies {
         }
         try {
             return new BodyStream(request.getInputStream(), length, contentMd5(request),
-                    PayloadSignature.of(request).signedSha256Hex());
+                    PayloadSignature.of(request).signedSha256Hex(), ChecksumHeaders.from(request));
         } catch (IOException e) {
             throw new S3Exception(S3ErrorCode.INCOMPLETE_BODY, "본문을 읽을 수 없다");
         }
@@ -48,6 +50,15 @@ public final class RequestBodies {
         Optional<String> md5 = contentMd5(request);
         if (md5.isPresent() && !md5.get().equals(Base64.getEncoder().encodeToString(ETag.newMd5().digest(body)))) {
             throw new S3Exception(S3ErrorCode.BAD_DIGEST, "Content-MD5 가 본문과 다르다");
+        }
+        Optional<ObjectChecksum> checksum = ChecksumHeaders.from(request); // DeleteObjects 는 boto3 가 CRC32 를 싣는다
+        if (checksum.isPresent()) {
+            ChecksumAlgorithm.Hasher hasher = checksum.get().algorithm().newHasher();
+            hasher.update(body, 0, body.length);
+            if (!checksum.get().matches(hasher.digest())) {
+                throw new S3Exception(S3ErrorCode.BAD_DIGEST, "The %s you specified did not match the calculated checksum."
+                        .formatted(checksum.get().algorithm().name()));
+            }
         }
         Optional<String> sha256 = PayloadSignature.of(request).signedSha256Hex();
         if (sha256.isPresent() && !sha256.get().equalsIgnoreCase(HexFormat.of().formatHex(sha256(body)))) {

@@ -287,6 +287,48 @@ class S3ApiIntegrationTest {
     }
 
     @Test
+    void 추가_체크섬은_본문과_대조하고_응답에_되돌려_준다() {
+        byte[] data = random(300 * 1024);
+        // SDK 가 계산해 헤더로 싣는다(평문 HTTP + 본문 서명이라 끝에 싣지 않는다)
+        var crc32c = s3.putObject(b -> b.bucket(BUCKET).key("checksum/crc32c")
+                .checksumAlgorithm(software.amazon.awssdk.services.s3.model.ChecksumAlgorithm.CRC32_C), RequestBody.fromBytes(data));
+        assertThat(crc32c.checksumCRC32C()).isEqualTo(base64(minidrive.objstore.domain.object.ChecksumAlgorithm.CRC32C, data));
+        var sha256 = s3.putObject(b -> b.bucket(BUCKET).key("checksum/sha256")
+                .checksumAlgorithm(software.amazon.awssdk.services.s3.model.ChecksumAlgorithm.SHA256), RequestBody.fromBytes(data));
+        assertThat(sha256.checksumSHA256()).isEqualTo(base64(minidrive.objstore.domain.object.ChecksumAlgorithm.SHA256, data));
+        assertThat(get("checksum/crc32c")).isEqualTo(data);
+
+        // 틀린 값을 주면 BadDigest, 객체는 생기지 않는다
+        String wrong = base64(minidrive.objstore.domain.object.ChecksumAlgorithm.CRC32C, random(10));
+        assertThatThrownBy(() -> s3.putObject(b -> b.bucket(BUCKET).key("checksum/wrong").checksumCRC32C(wrong),
+                RequestBody.fromBytes(data)))
+                .isInstanceOfSatisfying(S3Exception.class, e -> {
+                    assertThat(e.statusCode()).isEqualTo(400);
+                    assertThat(e.awsErrorDetails().errorCode()).isEqualTo("BadDigest");
+                });
+        assertThat(status(() -> s3.headObject(b -> b.bucket(BUCKET).key("checksum/wrong")))).isEqualTo(404);
+
+        // 파트에도
+        String key = "checksum/multipart";
+        String uploadId = s3.createMultipartUpload(b -> b.bucket(BUCKET).key(key)).uploadId();
+        var part = s3.uploadPart(b -> b.bucket(BUCKET).key(key).uploadId(uploadId).partNumber(1)
+                .checksumAlgorithm(software.amazon.awssdk.services.s3.model.ChecksumAlgorithm.CRC32), RequestBody.fromBytes(data));
+        assertThat(part.checksumCRC32()).isEqualTo(base64(minidrive.objstore.domain.object.ChecksumAlgorithm.CRC32, data));
+        assertThatThrownBy(() -> s3.uploadPart(b -> b.bucket(BUCKET).key(key).uploadId(uploadId).partNumber(2)
+                .checksumCRC32(wrong), RequestBody.fromBytes(data)))
+                .isInstanceOfSatisfying(S3Exception.class, e -> assertThat(e.awsErrorDetails().errorCode()).isEqualTo("BadDigest"));
+        s3.completeMultipartUpload(b -> b.bucket(BUCKET).key(key).uploadId(uploadId).multipartUpload(m -> m.parts(
+                CompletedPart.builder().partNumber(1).eTag(part.eTag()).checksumCRC32(part.checksumCRC32()).build())));
+        assertThat(get(key)).isEqualTo(data);
+    }
+
+    private static String base64(minidrive.objstore.domain.object.ChecksumAlgorithm algorithm, byte[] data) {
+        minidrive.objstore.domain.object.ChecksumAlgorithm.Hasher hasher = algorithm.newHasher();
+        hasher.update(data, 0, data.length);
+        return java.util.Base64.getEncoder().encodeToString(hasher.digest());
+    }
+
+    @Test
     void 멀티파트_규칙_위반과_중단() {
         String key = "big/bad.bin";
         String uploadId = s3.createMultipartUpload(b -> b.bucket(BUCKET).key(key)).uploadId();

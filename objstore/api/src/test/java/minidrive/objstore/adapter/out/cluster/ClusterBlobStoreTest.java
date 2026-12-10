@@ -18,6 +18,7 @@ import java.util.Set;
 import java.util.UUID;
 import minidrive.objstore.adapter.out.cluster.ClusterMap.GroupView;
 import minidrive.objstore.adapter.out.cluster.ClusterMap.MemberView;
+import minidrive.objstore.application.port.out.BlobStore;
 import minidrive.objstore.application.port.out.BlobStore.StoredBlob;
 import minidrive.objstore.domain.error.ErrorType;
 import minidrive.objstore.domain.error.ObjstoreException;
@@ -124,11 +125,11 @@ class ClusterBlobStoreTest {
         }
 
         @Override
-        BlobId putPrimary(PlacementClient.Assignment target, InputStream content, long length) {
+        BlobStore.PutResult putPrimary(PlacementClient.Assignment target, InputStream content, long length) {
             if (replicaFails) {
                 throw new NodeUnavailableException("복제 실패", null, List.of("http://e"));
             }
-            return new BlobId(target.group(), UUID.randomUUID());
+            return new BlobStore.PutResult(new BlobId(target.group(), UUID.randomUUID()), java.util.OptionalLong.empty());
         }
     };
 
@@ -166,7 +167,7 @@ class ClusterBlobStoreTest {
 
     @Test
     void 쓰기는_크기를_알려_배정받은_그룹의_주소를_돌려준다() {
-        assertThat(store.put(new ByteArrayInputStream(new byte[3]), 3).group()).isEqualTo(2);
+        assertThat(store.put(new ByteArrayInputStream(new byte[3]), 3).id().group()).isEqualTo(2);
         assertThat(assignedSizes).containsExactly(3L);
     }
 

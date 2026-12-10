@@ -1,12 +1,14 @@
 package minidrive.objstore.adapter.in.s3.controller;
 
 import jakarta.servlet.http.HttpServletRequest;
+import minidrive.objstore.adapter.in.s3.request.ChecksumHeaders;
 import minidrive.objstore.adapter.in.s3.request.CopySource;
 import minidrive.objstore.adapter.in.s3.request.MetadataHeaders;
 import minidrive.objstore.adapter.in.s3.request.RequestBodies;
 import minidrive.objstore.adapter.in.s3.request.VersionHeaders;
 import minidrive.objstore.adapter.in.s3.xml.S3XmlRequests;
 import minidrive.objstore.adapter.in.s3.xml.S3XmlResponses;
+import minidrive.objstore.application.port.in.BodyStream;
 import minidrive.objstore.application.port.in.MultipartUseCase;
 import minidrive.objstore.application.port.in.MultipartUseCase.PartsPage;
 import minidrive.objstore.domain.error.ErrorType;
@@ -53,9 +55,11 @@ class MultipartController {
                                     @RequestParam int partNumber,
                                     @RequestParam String uploadId,
                                     HttpServletRequest request) {
-        Part part = multipart.uploadPart(target, new UploadId(uploadId), new PartNumber(partNumber),
-                RequestBodies.stream(request));
-        return ResponseEntity.ok().eTag(part.etag().quoted()).build();
+        BodyStream body = RequestBodies.stream(request);
+        Part part = multipart.uploadPart(target, new UploadId(uploadId), new PartNumber(partNumber), body);
+        HttpHeaders headers = new HttpHeaders();
+        ChecksumHeaders.echo(body.expectedChecksum(), headers);
+        return ResponseEntity.ok().headers(headers).eTag(part.etag().quoted()).build();
     }
 
     @PutMapping(params = {"partNumber", "uploadId"}, headers = CopySource.HEADER)

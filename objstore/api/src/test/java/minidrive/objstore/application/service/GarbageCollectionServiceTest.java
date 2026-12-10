@@ -47,7 +47,7 @@ class GarbageCollectionServiceTest {
             new GarbageCollectionService(blobs, references, candidates, exclusive, new GcPolicy(GRACE), clock);
 
     private BlobId newBlob() {
-        return blobs.put(new ByteArrayInputStream(new byte[] {1, 2, 3}), 3);
+        return blobs.put(new ByteArrayInputStream(new byte[] {1, 2, 3}), 3).id();
     }
 
     @Test

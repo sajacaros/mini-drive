@@ -24,6 +24,8 @@ public enum ErrorType {
     INCOMPLETE_BODY,
     CONTENT_MD5_MISMATCH,
     CONTENT_SHA256_MISMATCH,
+    /** S3 추가 체크섬(x-amz-checksum-*)이 본문과 다르다. */
+    CHECKSUM_MISMATCH,
     INVALID_ARGUMENT,
     STORAGE_UNAVAILABLE
 }

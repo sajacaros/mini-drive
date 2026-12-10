@@ -4,11 +4,13 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.util.Optional;
+import minidrive.objstore.adapter.in.s3.request.ChecksumHeaders;
 import minidrive.objstore.adapter.in.s3.request.CopySource;
 import minidrive.objstore.adapter.in.s3.request.MetadataHeaders;
 import minidrive.objstore.adapter.in.s3.request.RequestBodies;
 import minidrive.objstore.adapter.in.s3.request.VersionHeaders;
 import minidrive.objstore.adapter.in.s3.xml.S3XmlResponses;
+import minidrive.objstore.application.port.in.BodyStream;
 import minidrive.objstore.application.port.in.ObjectUseCase;
 import minidrive.objstore.application.port.in.ObjectUseCase.DeleteResult;
 import minidrive.objstore.domain.object.ObjectLocator;
@@ -38,9 +40,11 @@ class ObjectController {
 
     @PutMapping(params = "!uploadId", headers = "!" + CopySource.HEADER)
     ResponseEntity<Void> put(ObjectLocator target, HttpServletRequest request) {
-        StoredObject stored = objects.put(target, MetadataHeaders.from(request), RequestBodies.stream(request));
+        BodyStream body = RequestBodies.stream(request);
+        StoredObject stored = objects.put(target, MetadataHeaders.from(request), body);
         HttpHeaders headers = new HttpHeaders();
         VersionHeaders.put(headers, VersionHeaders.VERSION_ID, stored.versionId());
+        ChecksumHeaders.echo(body.expectedChecksum(), headers);
         return ResponseEntity.ok().headers(headers).eTag(stored.etag().quoted()).build();
     }
 

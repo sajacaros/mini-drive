@@ -49,7 +49,7 @@ class ClusterBlobStore implements BlobStore {
     }
 
     @Override
-    public BlobId put(InputStream content, long length) {
+    public PutResult put(InputStream content, long length) {
         PlacementClient.Assignment target;
         try {
             target = placement.assign(length);
