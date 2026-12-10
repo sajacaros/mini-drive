@@ -20,7 +20,6 @@ import minidrive.objstore.domain.object.ETag;
 import minidrive.objstore.domain.object.ObjectLocator;
 import minidrive.objstore.domain.object.ObjectMetadata;
 import minidrive.objstore.domain.object.ResolvedRange;
-import minidrive.objstore.domain.object.Segments;
 import minidrive.objstore.domain.object.StoredObject;
 import minidrive.objstore.domain.object.VersionId;
 import minidrive.objstore.domain.object.VersioningRules;
@@ -62,8 +61,10 @@ class MultipartService implements MultipartUseCase {
     @Override
     public Part uploadPart(ObjectLocator target, UploadId uploadId, PartNumber number, BodyStream body) {
         requireUpload(uploadId, target);
-        BlobWriter.WrittenBlob blob = blobWriter.write(body);
-        Part part = new Part(number, blob.etag(), Segments.of(blob.segment()), clock.instant());
+        // 파트도 스트라이프로 잘린다(spec 4.4절). 같은 번호로 다시 올리면 옛 파트의 blob 들은 더는 아무도 가리키지 않아
+        // 쓰레기 수집이 회수한다 — 객체 덮어쓰기와 같은 방식. 바로 지우지 않는 것은 같은 파트로 완료 중인 요청이 옛 세그먼트를 이미 객체에 적었을 수 있어서다(수집은 지우기 전에 참조를 다시 본다)
+        BlobWriter.Written written = blobWriter.write(body);
+        Part part = new Part(number, written.etag(), written.segments(), clock.instant());
         uploads.savePart(uploadId, target, part);
         return part;
     }

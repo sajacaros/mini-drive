@@ -15,7 +15,6 @@ import minidrive.objstore.domain.object.DeleteMarker;
 import minidrive.objstore.domain.object.ObjectLocator;
 import minidrive.objstore.domain.object.ObjectMetadata;
 import minidrive.objstore.domain.object.ResolvedRange;
-import minidrive.objstore.domain.object.Segments;
 import minidrive.objstore.domain.object.StoredObject;
 import minidrive.objstore.domain.object.VersionId;
 import minidrive.objstore.domain.object.VersioningRules;
@@ -51,9 +50,9 @@ class ObjectService implements ObjectUseCase {
     @Override
     public StoredObject put(ObjectLocator target, ObjectMetadata metadata, BodyStream body) {
         Bucket bucket = bucketGuard.require(target.bucket());
-        BlobWriter.WrittenBlob blob = blobWriter.write(body);
+        BlobWriter.Written written = blobWriter.write(body);
         StoredObject object = new StoredObject(target, VersioningRules.versionForWrite(bucket.versioning()),
-                blob.etag(), metadata, clock.instant(), Segments.of(blob.segment()));
+                written.etag(), metadata, clock.instant(), written.segments());
         objects.save(object);
         return object;
     }

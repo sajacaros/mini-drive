@@ -13,12 +13,13 @@ import minidrive.objstore.domain.error.ObjstoreException;
 import minidrive.objstore.domain.object.ChecksumAlgorithm;
 import minidrive.objstore.domain.object.ETag;
 import minidrive.objstore.domain.object.ObjectChecksum;
+import minidrive.objstore.domain.object.StripePolicy;
 import org.junit.jupiter.api.Test;
 
 class BlobWriterTest {
 
     private final InMemoryBlobStore store = new InMemoryBlobStore();
-    private final BlobWriter writer = new BlobWriter(store);
+    private final BlobWriter writer = new BlobWriter(store, StripePolicy.defaults());
     private final byte[] data = "hello".getBytes();
 
     private BodyStream body(byte[] content, long length, Optional<String> md5, Optional<String> sha256) {
@@ -29,16 +30,16 @@ class BlobWriterTest {
     void 기대값이_맞으면_blob_을_남기고_MD5_ETag_를_준다() {
         String md5 = Base64.getEncoder().encodeToString(ETag.newMd5().digest(data));
         String sha256 = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
-        BlobWriter.WrittenBlob blob = writer.write(body(data, 5, Optional.of(md5), Optional.of(sha256)));
+        BlobWriter.Written blob = writer.write(body(data, 5, Optional.of(md5), Optional.of(sha256)));
         assertThat(blob.etag().value()).isEqualTo("5d41402abc4b2a76b9719d911017c592");
-        assertThat(blob.segment().length()).isEqualTo(5);
+        assertThat(blob.segments().items()).singleElement().satisfies(s -> assertThat(s.length()).isEqualTo(5));
         assertThat(store.size()).isEqualTo(1);
     }
 
     @Test
     void 서명이_본문을_덮지_않으면_SHA256_을_계산하지_않는다() throws Exception {
         java.util.concurrent.atomic.AtomicInteger made = new java.util.concurrent.atomic.AtomicInteger();
-        BlobWriter counting = new BlobWriter(store, () -> {
+        BlobWriter counting = new BlobWriter(store, StripePolicy.defaults(), () -> {
             made.incrementAndGet();
             try {
                 return java.security.MessageDigest.getInstance("SHA-256");
@@ -93,7 +94,7 @@ class BlobWriterTest {
                 return new PutResult(real.id(), java.util.OptionalLong.of(real.crc32c().getAsLong() ^ 1));
             }
         };
-        assertThatThrownBy(() -> new BlobWriter(tampering).write(body(data, 5, Optional.empty(), Optional.empty())))
+        assertThatThrownBy(() -> new BlobWriter(tampering, StripePolicy.defaults()).write(body(data, 5, Optional.empty(), Optional.empty())))
                 .isInstanceOfSatisfying(ObjstoreException.class,
                         e -> assertThat(e.type()).as("503 이어야 클라이언트가 다시 보낸다").isEqualTo(ErrorType.STORAGE_UNAVAILABLE));
         assertThat(tampering.size()).isZero();
@@ -123,7 +124,7 @@ class BlobWriterTest {
             public PutResult put(java.io.InputStream content, long length) {
                 throw new ObjstoreException(ErrorType.STORAGE_UNAVAILABLE, "노드에 연결할 수 없다");
             }
-        });
+        }, StripePolicy.defaults());
         assertThatThrownBy(() -> failing.write(body(data, 5, Optional.empty(), Optional.empty())))
                 .isInstanceOfSatisfying(ObjstoreException.class,
                         e -> assertThat(e.type()).as("503 이어야 클라이언트가 다시 시도한다")
@@ -132,7 +133,7 @@ class BlobWriterTest {
 
     @Test
     void 상한을_넘으면_받기_전에_거절한다() {
-        assertRejected(body(data, BlobWriter.MAX_BLOB_SIZE + 1, Optional.empty(), Optional.empty()), ErrorType.ENTITY_TOO_LARGE);
+        assertRejected(body(data, BlobWriter.MAX_BODY_SIZE + 1, Optional.empty(), Optional.empty()), ErrorType.ENTITY_TOO_LARGE);
     }
 
     private void assertRejected(BodyStream body, ErrorType expected) {

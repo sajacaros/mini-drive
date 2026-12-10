@@ -35,6 +35,9 @@ objstore:
   credentials:
     access-key: ${S3_ACCESS_KEY:}
     secret-key: ${S3_SECRET_KEY:}
+  # 본문을 이 크기마다 잘라 blob 으로 쓴다(spec 4.4절). 1MB ~ 16MB(데이터 노드 검증 상한) 밖이면 기동 실패
+  stripe:
+    size: ${OBJSTORE_STRIPE_SIZE:8MB}
   # 데이터 라우팅(spec 6.3절): 배치 서비스에서 그룹을 받아 데이터 노드에 쓰고 읽는다
   cluster:
     placement-url: ${OBJSTORE_PLACEMENT_URL:http://localhost:8081}
