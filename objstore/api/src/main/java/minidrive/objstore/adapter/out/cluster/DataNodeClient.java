@@ -3,6 +3,7 @@ package minidrive.objstore.adapter.out.cluster;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import java.io.InputStream;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -23,6 +24,8 @@ class DataNodeClient {
     static final String CODE_HEADER = "X-Objstore-Code";
     /** 닿지 않는다고 알려진 조각 번호. 받은 노드가 그 조각을 가장 나중에 시도한다(멈춘 노드 이름 풀이를 기다리지 않게). */
     static final String UNAVAILABLE_HEADER = "X-Objstore-Shards-Unavailable";
+    /** 코디네이터가 조각을 모으며 닿지 못한 노드 주소(쉼표 구분). 복원해 200 을 줄 때도 온다(spec 13절). */
+    static final String UNREACHABLE_HEADER = "X-Objstore-Unreachable";
 
     private final RestClient client;
 
@@ -35,6 +38,14 @@ class DataNodeClient {
 
     /** 주 노드가 부 노드 복제에 실패했을 때(502)의 응답. */
     private record ReplicationFailure(String error, @JsonProperty("failed_replicas") List<String> failedReplicas) {
+    }
+
+    /** 연 본문과, 소거 코드 코디네이터가 알려 준 닿지 못한 조각 노드. */
+    record Opened(InputStream body, List<String> unreachable) {
+
+        Opened {
+            unreachable = unreachable == null ? List.of() : List.copyOf(unreachable);
+        }
     }
 
     record Listed(@JsonProperty("blob_id") String blobId, long size, @JsonProperty("created_at") long createdAt) {
@@ -89,7 +100,7 @@ class DataNodeClient {
     }
 
     /** @param shards 소거 코드 그룹이면 조각 경로. 받은 노드가 조각을 모아(필요하면 복원해) 준다. */
-    InputStream open(String node, Segment segment, Optional<ClusterMap.ShardRoute> shards) {
+    Opened open(String node, Segment segment, Optional<ClusterMap.ShardRoute> shards) {
         long last = segment.offset() + segment.length() - 1;
         try {
             return client.get()
@@ -109,7 +120,10 @@ class DataNodeClient {
                             response.close();
                             throw new NodeUnavailableException(node + ": blob " + segment.blobId() + " 읽기 " + status, status);
                         }
-                        return response.getBody();
+                        String unreachable = response.getHeaders().getFirst(UNREACHABLE_HEADER);
+                        List<String> urls = unreachable == null ? List.of() : Arrays.stream(unreachable.split(","))
+                                .map(String::trim).filter(s -> !s.isEmpty()).toList();
+                        return new Opened(response.getBody(), urls);
                     }, false);
         } catch (RestClientException e) {
             throw new NodeUnavailableException(node + ": 읽기 실패", e);

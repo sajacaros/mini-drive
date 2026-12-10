@@ -5,6 +5,7 @@
 package placement
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -55,6 +56,14 @@ type Config struct {
 	RebalanceDrain time.Duration
 	// RebalanceRate 는 옮기는 복사의 초당 바이트 상한이다(데이터 노드가 지킨다). 0 이면 기본 32 MiB/s, 음수면 무제한
 	RebalanceRate int64
+	// ProbeTimeout 은 의심 보고를 받았을 때 배치 서비스가 그 노드의 /health 를 직접 찔러 보는 제한 시간이다(spec 13절).
+	// 기본 1s — 데이터 경로의 연결 제한(2초)보다 짧게.
+	ProbeTimeout time.Duration
+	// Probe 는 확인 탐침이다: 닿으면 nil. 비우면 url+"/health" GET 이 200 인지 본다(테스트에서 바꾼다).
+	Probe func(ctx context.Context, url string) error
+	// WriteCooldown 은 쓰기 실패 보고에 그룹이 실려 오면 그 그룹을 쓰기 배정에서 빼 두는 시간이다(spec 13절).
+	// 노드 의심(탐침을 거침)과 별개다 — 주·부 노드 사이만 끊겨 탐침은 성공해도 그 그룹의 쓰기는 실패하므로. 기본 5s
+	WriteCooldown time.Duration
 	Now           func() time.Time
 	Log           *slog.Logger
 }
@@ -90,6 +99,15 @@ func (c *Config) fill() {
 	if c.RebalanceRate == 0 {
 		c.RebalanceRate = 32 << 20
 	}
+	if c.ProbeTimeout <= 0 {
+		c.ProbeTimeout = time.Second
+	}
+	if c.WriteCooldown <= 0 {
+		c.WriteCooldown = 5 * time.Second
+	}
+	if c.Probe == nil {
+		c.Probe = healthProbe
+	}
 	if c.Now == nil {
 		c.Now = time.Now
 	}
@@ -107,8 +125,9 @@ type Node struct {
 	FreeBytes     uint64
 	LastSeen      time.Time
 	Groups        map[uint32]int // 그룹 id → 노드가 가진 blob 수(하트비트 보고)
-	// SuspectedAt 은 데이터 경로(API)가 이 노드에 닿지 못했다고 알린 시각이다. 그 뒤 하트비트가 오기 전까지는
-	// 쓰기 배정에서 뺀다 — 하트비트 시간 초과(다운 판정)를 기다리지 않고 쓰기를 살리려고. 저장하지 않는다.
+	// SuspectedAt 은 데이터 경로(API·데이터 노드)가 이 노드에 닿지 못했다고 알리고 배치 서비스도 닿지 못함을 확인한
+	// 시각이다(spec 13절). 그 뒤 하트비트가 오기 전까지는 쓰기 배정에서 빼고, 클러스터 맵에 suspect 로 실어 읽기에서
+	// 뒤로 미룬다 — 하트비트 시간 초과(다운 판정)를 기다리지 않으려고. 대체(재복제)의 판단에는 쓰지 않는다. 저장하지 않는다.
 	SuspectedAt time.Time
 }
 
@@ -213,6 +232,10 @@ type Service struct {
 	formerMembers map[uint32]map[string]bool
 	// lastRebalance 는 마지막으로 옮길 것을 찾은 시각이다(RebalanceInterval).
 	lastRebalance time.Time
+	// probes 는 진행 중인 확인 탐침이다(노드 id → 탐침). 같은 노드에 대한 보고는 하나의 탐침을 함께 기다린다.
+	probes map[string]*probeCall
+	// cooling 은 쓰기 실패로 쉬는 그룹이다(그룹 id → 쉼이 끝나는 시각). 메모리에만 둔다
+	cooling map[uint32]time.Time
 }
 
 func Open(path string, cfg Config) (*Service, error) {
@@ -250,7 +273,8 @@ CREATE TABLE IF NOT EXISTS moves (group_id INTEGER PRIMARY KEY, position INTEGER
 		}
 	}
 	s := &Service{cfg: cfg, db: db, started: cfg.Now(), nodes: map[string]*Node{}, groups: map[uint32]*Group{},
-		formerMembers: map[uint32]map[string]bool{}}
+		formerMembers: map[uint32]map[string]bool{}, probes: map[string]*probeCall{},
+		cooling: map[uint32]time.Time{}}
 	if err := s.load(); err != nil {
 		db.Close()
 		return nil, err
@@ -656,6 +680,9 @@ func (s *Service) writable(g *Group) bool {
 	if len(g.Members) < s.groupSize(g) || g.Move != nil {
 		return false // 구성원이 모자라거나, 옮기는 중이다(새 구성원이 목록을 다 받을 때까지 그룹을 얼린다)
 	}
+	if s.cfg.Now().Before(s.cooling[g.ID]) {
+		return false // 쓰기 실패로 쉬는 중이다(CoolGroup)
+	}
 	for _, m := range g.Members {
 		n := s.nodes[m.NodeID]
 		if m.State != InSync || !s.isUp(n) || s.suspected(n) {
@@ -665,7 +692,29 @@ func (s *Service) writable(g *Group) bool {
 	return true
 }
 
-// Suspect 는 데이터 경로가 url 의 노드에 닿지 못했다고 알린다. 모르는 주소면 무시한다.
+// CoolGroup 은 그룹 id 의 쓰기가 실패했다는 보고다. 탐침과 상관없이 WriteCooldown 동안 쓰기 배정에서 뺀다.
+// 쓰기 배정에만 쓴다 — 읽기·대체·재균형은 보지 않는다. 쉼이 끝나면 저절로 돌아오고, 또 실패하면 다시 건다.
+// 모르는 그룹이면 거짓.
+func (s *Service) CoolGroup(id uint32, reporter string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.groups[id] == nil {
+		return false
+	}
+	until := s.cfg.Now().Add(s.cfg.WriteCooldown)
+	s.cooling[id] = until
+	for g, t := range s.cooling { // 끝난 쉼은 버린다
+		if !s.cfg.Now().Before(t) {
+			delete(s.cooling, g)
+		}
+	}
+	s.cfg.Log.Warn("쓰기 실패 보고 — 그룹을 잠깐 쓰기 배정에서 뺀다", "group", id, "reporter", reporter,
+		"cooldown", s.cfg.WriteCooldown.String())
+	return true
+}
+
+// Suspect 는 url 의 노드를 확인 없이 바로 의심으로 표시한다. 모르는 주소면 무시한다.
+// 데이터 경로의 보고는 Report(확인 탐침을 거친다)로 받는다. 이것은 탐침이 확인한 뒤와 테스트가 쓴다.
 func (s *Service) Suspect(url string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()

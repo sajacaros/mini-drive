@@ -17,6 +17,7 @@ import (
 	"github.com/sajacaros/mini-drive/objstore/datanode/internal/ecio"
 	"github.com/sajacaros/mini-drive/objstore/datanode/internal/erasure"
 	"github.com/sajacaros/mini-drive/objstore/datanode/internal/store"
+	"github.com/sajacaros/mini-drive/objstore/datanode/internal/suspect"
 )
 
 // SyncInstruction 은 배치 서비스의 재복제 지시다: Group 의 blob 을 Source(동기화된 구성원)에서 끌어와 채운다.
@@ -56,17 +57,27 @@ type Syncer struct {
 	moveRate *throttle
 	// stallTimeout 동안 본문이 한 바이트도 오지 않으면 그 요청을 끊는다(기본 10초)
 	stallTimeout time.Duration
+	// suspect 는 출처·조각 노드에 닿지 못하면 배치 서비스에 알린다(spec 13절) — 배치 서비스가 확인해 의심으로 표시하면
+	// 다음 하트비트의 지시가 다른 출처로 바뀐다(다운 판정 15초를 기다리지 않는다). nil 이면 알리지 않는다
+	suspect *suspect.Reporter
 }
+
+// SetSuspectReporter 는 닿지 못한 노드를 배치 서비스에 알리게 한다.
+func (s *Syncer) SetSuspectReporter(r *suspect.Reporter) { s.suspect = r }
 
 // 출처가 본문 도중에 죽으면(컨테이너가 사라져 RST 도 오지 않음) 읽기가 TCP 가 포기할 때까지 멈춘다 — E2E 에서
 // 옮기던 옛 노드를 죽이자 조각 하나에 30초가 걸렸다. 클러스터 전송은 연결 시간만 묶으므로(큰 본문) 진행이 멈춘 것을 따로 본다.
 const defaultStallTimeout = 10 * time.Second
 
 // guardStall 은 parent 에서 나온 ctx 와, 본문을 감싸 읽을 때마다 기한을 미루는 함수를 준다. 기한(stallTimeout)이 지나면
-// ctx 가 취소되어 그 ctx 로 연 요청·본문 읽기가 끊긴다. 다 쓰면 stop 을 부른다.
-func (s *Syncer) guardStall(parent context.Context) (ctx context.Context, wrap func(io.ReadCloser) io.ReadCloser, stop func()) {
+// ctx 가 취소되어 그 ctx 로 연 요청·본문 읽기가 끊긴다. 다 쓰면 stop 을 부른다. node 가 있으면(읽는 노드가 하나) 멈췄을 때
+// 그 노드를 배치 서비스에 알린다 — 본문 도중에 죽은 노드다.
+func (s *Syncer) guardStall(parent context.Context, node string) (ctx context.Context, wrap func(io.ReadCloser) io.ReadCloser, stop func()) {
 	ctx, cancel := context.WithCancel(parent)
-	timer := time.AfterFunc(s.stallTimeout, cancel)
+	timer := time.AfterFunc(s.stallTimeout, func() {
+		cancel()
+		s.suspect.Report(node, "재복제 본문이 멈췄다")
+	})
 	wrap = func(rc io.ReadCloser) io.ReadCloser {
 		return &stallReader{ReadCloser: rc, timer: timer, d: s.stallTimeout}
 	}
@@ -285,9 +296,9 @@ func (s *Syncer) rebuildShard(ctx context.Context, in SyncInstruction, id store.
 	if st.unreachable == nil {
 		st.unreachable = ecio.Hints{}
 	}
-	fetch := countingFetcher(ecio.RemoteFetcher(s.client, s.token, id.String(), in.Members, -1, nil), &st.fetched,
-		st.unreachable)
-	gctx, guard, stop := s.guardStall(ctx)
+	fetch := countingFetcher(s.reporting(ecio.RemoteFetcher(s.client, s.token, id.String(), in.Members, -1, nil)),
+		&st.fetched, st.unreachable)
+	gctx, guard, stop := s.guardStall(ctx, "") // 조각 k 개를 함께 읽는다 — 어느 것이 멈췄는지 모른다
 	defer stop()
 	rc, err := ecio.Reconstruct(gctx, codec, fetch, st.unreachable, in.Shard, 0, shardSize)
 	if err != nil {
@@ -333,9 +344,9 @@ func (s *Syncer) moveShard(ctx context.Context, in SyncInstruction, id store.Blo
 			c := b.CRC32C // 목록이 옛 구성원의 것이고 그 조각이 이 자리다 — 그 CRC 가 곧 받을 바이트의 CRC
 			crc = &c
 		}
-		fetch := countingFetcher(ecio.RemoteFetcher(s.client, s.token, id.String(), in.Members, -1, nil), &st.fetched,
-			st.unreachable)
-		gctx, guard, stop := s.guardStall(ctx)
+		fetch := countingFetcher(s.reporting(ecio.RemoteFetcher(s.client, s.token, id.String(), in.Members, -1, nil)),
+			&st.fetched, st.unreachable)
+		gctx, guard, stop := s.guardStall(ctx, in.Members[in.Shard])
 		rc, err := fetch(gctx, in.Shard, 0, shardSize) // 닿지 못하면 countingFetcher 가 그 자리를 닿지 않음으로 적는다
 		if err == nil {
 			rc = guard(rc)
@@ -431,6 +442,17 @@ func (r *throttledReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// reporting 은 조각 노드에 닿지 못하면 배치 서비스에 알리는 Fetcher 다.
+func (s *Syncer) reporting(f ecio.Fetcher) ecio.Fetcher {
+	return func(ctx context.Context, shard int, start, end int64) (io.ReadCloser, error) {
+		rc, err := f(ctx, shard, start, end)
+		if url, ok := ecio.UnreachableURL(err); ok {
+			s.suspect.Report(url, fmt.Sprintf("재복제 조각 %d 읽기", shard))
+		}
+		return rc, err
+	}
+}
+
 // countingFetcher 는 읽어 온 바이트를 세고(복구 비용 측정) 닿지 못한 조각 자리를 적는다. 한꺼번에 불릴 수 있다.
 func countingFetcher(f ecio.Fetcher, total *int64, unreachable ecio.Hints) ecio.Fetcher {
 	var mu sync.Mutex
@@ -450,7 +472,7 @@ func countingFetcher(f ecio.Fetcher, total *int64, unreachable ecio.Hints) ecio.
 
 func (s *Syncer) list(ctx context.Context, source string, group uint32, after string, until int64) ([]listedBlob, error) {
 	url := fmt.Sprintf("%s/blobs?group=%d&after=%s&created_before=%d&limit=%d", source, group, after, until, syncPage)
-	res, err := s.do(ctx, http.MethodGet, url)
+	res, err := s.do(ctx, source, http.MethodGet, url)
 	if err != nil {
 		return nil, err
 	}
@@ -466,9 +488,9 @@ func (s *Syncer) list(ctx context.Context, source string, group uint32, after st
 
 func (s *Syncer) copy(ctx context.Context, source string, group uint32, id store.BlobID, b listedBlob, move bool,
 	st *syncStats) error {
-	gctx, guard, stop := s.guardStall(ctx)
+	gctx, guard, stop := s.guardStall(ctx, source)
 	defer stop()
-	res, err := s.do(gctx, http.MethodGet, source+"/blobs/"+id.String())
+	res, err := s.do(gctx, source, http.MethodGet, source+"/blobs/"+id.String())
 	if errors.Is(err, errGone) {
 		return nil // 목록을 뽑은 뒤 지워졌다 — 채울 필요가 없다
 	}
@@ -491,7 +513,8 @@ func (s *Syncer) copy(ctx context.Context, source string, group uint32, id store
 
 var errGone = errors.New("출처에 blob 이 없다")
 
-func (s *Syncer) do(ctx context.Context, method, url string) (*http.Response, error) {
+// do 는 node 에 요청을 보낸다. 닿지 못하면(부른 쪽이 그만둔 것이 아니면) node 를 배치 서비스에 알린다.
+func (s *Syncer) do(ctx context.Context, node, method, url string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, url, nil)
 	if err != nil {
 		return nil, err
@@ -499,6 +522,9 @@ func (s *Syncer) do(ctx context.Context, method, url string) (*http.Response, er
 	req.Header.Set("X-Objstore-Token", s.token)
 	res, err := s.client.Do(req)
 	if err != nil {
+		if ctx.Err() == nil {
+			s.suspect.Report(node, "재복제 출처 요청")
+		}
 		return nil, err
 	}
 	if res.StatusCode == http.StatusNotFound {

@@ -2,6 +2,7 @@ package minidrive.objstore.adapter.out.cluster;
 
 import java.net.http.HttpClient;
 import java.time.Clock;
+import java.util.concurrent.Executors;
 import minidrive.objstore.application.port.out.BlobStore;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -25,6 +26,10 @@ class ClusterConfiguration {
                 .defaultHeader(TOKEN_HEADER, properties.token());
         PlacementClient placement = new PlacementClient(base.clone().baseUrl(properties.placementUrl().toString()).build());
         ClusterMapCache map = new ClusterMapCache(placement, properties.mapRefresh(), clock);
-        return new ClusterBlobStore(placement, map, new DataNodeClient(base.build()));
+        // 의심 보고는 읽기 응답을 붙잡지 않게 가상 스레드에서 보낸다(배치 서비스가 확인 탐침으로 최대 1초 붙잡는다)
+        SuspectReporter suspects = new SuspectReporter(placement, map,
+                Executors.newThreadPerTaskExecutor(Thread.ofVirtual().name("objstore-suspect-", 0).factory()), clock,
+                SuspectReporter.DEFAULT_COOLDOWN);
+        return new ClusterBlobStore(placement, map, new DataNodeClient(base.build()), suspects);
     }
 }

@@ -88,14 +88,17 @@ class ErasureCodeWireTest {
                 .andExpect(header(DataNodeClient.CODE_HEADER, "8+4"))
                 .andExpect(header(DataNodeClient.SHARDS_HEADER, shards))
                 .andExpect(header(DataNodeClient.UNAVAILABLE_HEADER, "2,9"))
-                .andRespond(withStatus(HttpStatus.PARTIAL_CONTENT).body("abc"));
+                .andRespond(withStatus(HttpStatus.PARTIAL_CONTENT).body("abc")
+                        .header(DataNodeClient.UNREACHABLE_HEADER, "http://dn2, http://dn9"));
         DataNodeClient nodes = new DataNodeClient(builder.build());
 
         BlobId written = nodes.putPrimary(new PlacementClient.Assignment(6, "ec", 8, 4, "http://dn0", List.of(), urls(12)),
                 new ByteArrayInputStream("abc".getBytes()), 3);
         assertThat(written).isEqualTo(new BlobId(6, id));
-        try (InputStream in = nodes.open("http://dn3", Segment.wholeBlob(written, 3),
-                Optional.of(new ClusterMap.ShardRoute("8+4", urls(12), List.of(2, 9))))) {
+        DataNodeClient.Opened opened = nodes.open("http://dn3", Segment.wholeBlob(written, 3),
+                Optional.of(new ClusterMap.ShardRoute("8+4", urls(12), List.of(2, 9))));
+        assertThat(opened.unreachable()).as("코디네이터가 닿지 못한 조각 노드(3-7)").containsExactly("http://dn2", "http://dn9");
+        try (InputStream in = opened.body()) {
             assertThat(new String(in.readAllBytes())).isEqualTo("abc");
         }
         server.verify();
