@@ -46,8 +46,17 @@ type Config struct {
 	// ReplaceAfter 넘게 다운인 구성원은 다른 노드로 대체하고 재복제한다. 기본 5m — 배포·재기동처럼 잠깐
 	// 내려간 노드 때문에 그룹 전체를 다시 복제하지 않으려고 다운 판정(NodeTimeout)보다 길게 둔다.
 	ReplaceAfter time.Duration
-	Now          func() time.Time
-	Log          *slog.Logger
+	// Rebalance 가 켜져 있으면 쏠린 그룹의 구성원을 덜 쓰인 노드로 옮긴다(계획된 대체, spec 12절).
+	Rebalance bool
+	// RebalanceInterval 마다 한 번 옮길 것을 찾는다. 기본 30s
+	RebalanceInterval time.Duration
+	// RebalanceDrain 은 옮기기를 정한 뒤 복사를 시작하기까지 기다리는 시간이다 — 그 그룹은 쓰기 배정에서 빠지지만
+	// 이미 배정받아 진행 중인 쓰기가 끝나야 새 구성원의 목록에 들어간다. 기본 30s
+	RebalanceDrain time.Duration
+	// RebalanceRate 는 옮기는 복사의 초당 바이트 상한이다(데이터 노드가 지킨다). 0 이면 기본 32 MiB/s, 음수면 무제한
+	RebalanceRate int64
+	Now           func() time.Time
+	Log           *slog.Logger
 }
 
 func (c *Config) fill() {
@@ -71,6 +80,15 @@ func (c *Config) fill() {
 	}
 	if c.ReplaceAfter <= 0 {
 		c.ReplaceAfter = 5 * time.Minute
+	}
+	if c.RebalanceInterval <= 0 {
+		c.RebalanceInterval = 30 * time.Second
+	}
+	if c.RebalanceDrain <= 0 {
+		c.RebalanceDrain = 30 * time.Second
+	}
+	if c.RebalanceRate == 0 {
+		c.RebalanceRate = 32 << 20
 	}
 	if c.Now == nil {
 		c.Now = time.Now
@@ -174,8 +192,11 @@ type Group struct {
 	ID     uint32
 	Scheme string
 	// Code 는 소거 코드 그룹의 부호다. 복제 그룹이면 0 값이다.
-	Code    Code
-	Members []Member
+	Code      Code
+	Members   []Member
+	CreatedAt time.Time
+	// Move 는 진행 중인 계획된 대체(재균형)다. 없으면 nil
+	Move *Move
 }
 
 // Service 는 배치 서비스의 상태와 결정이다. 메서드는 동시에 불러도 된다.
@@ -190,6 +211,8 @@ type Service struct {
 	nextRR int // 쓰기 그룹 배정 순번(round-robin)
 	// formerMembers 는 대체된 옛 구성원이다. 돌아오면 그 그룹을 지우게 한다.
 	formerMembers map[uint32]map[string]bool
+	// lastRebalance 는 마지막으로 옮길 것을 찾은 시각이다(RebalanceInterval).
+	lastRebalance time.Time
 }
 
 func Open(path string, cfg Config) (*Service, error) {
@@ -208,7 +231,9 @@ CREATE TABLE IF NOT EXISTS members (
   group_id INTEGER NOT NULL, position INTEGER NOT NULL, node_id TEXT NOT NULL, state TEXT NOT NULL,
   PRIMARY KEY (group_id, position));
 CREATE TABLE IF NOT EXISTS former_members (group_id INTEGER NOT NULL, node_id TEXT NOT NULL,
-  PRIMARY KEY (group_id, node_id));`); err != nil {
+  PRIMARY KEY (group_id, node_id));
+CREATE TABLE IF NOT EXISTS moves (group_id INTEGER PRIMARY KEY, position INTEGER NOT NULL,
+  from_node TEXT NOT NULL, to_node TEXT NOT NULL, started_at INTEGER NOT NULL);`); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -270,23 +295,24 @@ func (s *Service) load() error {
 		s.formerMembers[g][node] = true
 	}
 	rows.Close()
-	rows, err = s.db.Query(`SELECT g.id, g.scheme, g.data_shards, g.parity_shards, m.node_id, m.state
+	rows, err = s.db.Query(`SELECT g.id, g.scheme, g.data_shards, g.parity_shards, g.created_at, m.node_id, m.state
 		FROM groups g JOIN members m ON m.group_id = g.id ORDER BY g.id, m.position`)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
 	for rows.Next() {
 		var id uint32
 		var scheme string
 		var code Code
+		var created int64
 		var m Member
-		if err := rows.Scan(&id, &scheme, &code.K, &code.M, &m.NodeID, &m.State); err != nil {
+		if err := rows.Scan(&id, &scheme, &code.K, &code.M, &created, &m.NodeID, &m.State); err != nil {
+			rows.Close()
 			return err
 		}
 		g := s.groups[id]
 		if g == nil {
-			g = &Group{ID: id, Scheme: scheme}
+			g = &Group{ID: id, Scheme: scheme, CreatedAt: time.UnixMilli(created)}
 			if scheme == SchemeEC {
 				g.Code = code
 			}
@@ -294,7 +320,12 @@ func (s *Service) load() error {
 		}
 		g.Members = append(g.Members, m)
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	return s.loadMoves()
 }
 
 // HeartbeatReport 는 데이터 노드가 보낸 상태다.
@@ -354,6 +385,9 @@ func (s *Service) reconcileLocked() error {
 	if s.cfg.Now().Sub(s.started) < s.cfg.StartupGrace {
 		return nil
 	}
+	if err := s.tendMoves(); err != nil {
+		return err
+	}
 	if err := s.replaceLostMembers(); err != nil {
 		return err
 	}
@@ -367,6 +401,9 @@ func (s *Service) reconcileLocked() error {
 		if err := s.createMissingGroups(groupKind{Scheme: SchemeEC, Code: p.Code}, p.Groups); err != nil {
 			return err
 		}
+	}
+	if s.cfg.Rebalance {
+		return s.rebalance()
 	}
 	return nil
 }
@@ -441,7 +478,7 @@ func (s *Service) adoptReportedGroups() error {
 // createGroup 은 그룹을 만든다. states 에 없는 구성원은 새 그룹이면 InSync(비어 있으니 이미 다 가졌다),
 // 받아들인 그룹이면 Syncing(데이터를 채워야 한다)이다.
 func (s *Service) createGroup(id uint32, kind groupKind, nodes []*Node, states map[string]string) error {
-	g := &Group{ID: id, Scheme: kind.Scheme, Code: kind.Code}
+	g := &Group{ID: id, Scheme: kind.Scheme, Code: kind.Code, CreatedAt: s.cfg.Now()}
 	for _, n := range nodes {
 		state := InSync
 		if states != nil {
@@ -616,8 +653,8 @@ func (s *Service) suspected(n *Node) bool {
 
 // writable 은 그룹이 쓰기를 받을 수 있는지다: 구성원이 다 찼고, 모두 동기화됐고, 모두 살아 있고 의심받지 않는다.
 func (s *Service) writable(g *Group) bool {
-	if len(g.Members) < s.groupSize(g) {
-		return false
+	if len(g.Members) < s.groupSize(g) || g.Move != nil {
+		return false // 구성원이 모자라거나, 옮기는 중이다(새 구성원이 목록을 다 받을 때까지 그룹을 얼린다)
 	}
 	for _, m := range g.Members {
 		n := s.nodes[m.NodeID]
@@ -721,6 +758,8 @@ func (s *Service) nextWritable(kind groupKind) *Group {
 type ClusterMap struct {
 	Groups []GroupView `json:"groups"`
 	Nodes  []NodeView  `json:"nodes"`
+	// Balance 는 구성원 자리의 쏠림이다(재균형의 판단 근거, spec 12절). API 는 읽지 않는다 — 운영·측정용
+	Balance BalanceView `json:"balance"`
 }
 
 type GroupView struct {
@@ -731,6 +770,17 @@ type GroupView struct {
 	ParityShards int          `json:"parity_shards,omitempty"`
 	Writable     bool         `json:"writable"`
 	Members      []MemberView `json:"members"`
+	// Moving 은 진행 중인 계획된 대체다. 옮기는 동안 Members 의 그 자리는 옛 노드(동기화됨, 읽기 대상) 그대로다
+	Moving *MoveView `json:"moving,omitempty"`
+}
+
+type MoveView struct {
+	Position  int    `json:"position"`
+	From      string `json:"from"`
+	To        string `json:"to"`
+	ToURL     string `json:"to_url"`
+	StartedAt int64  `json:"started_at"`
+	Copying   bool   `json:"copying"` // 기다림(RebalanceDrain)이 끝나 새 구성원에게 복사를 지시했다
 }
 
 type MemberView struct {
@@ -758,6 +808,10 @@ func (s *Service) Map() ClusterMap {
 	var cm ClusterMap
 	for _, g := range s.sortedGroups() {
 		view := GroupView{ID: g.ID, Scheme: g.Scheme, DataShards: g.Code.K, ParityShards: g.Code.M, Writable: s.writable(g)}
+		if mv := g.Move; mv != nil {
+			view.Moving = &MoveView{Position: mv.Position, From: mv.From, To: mv.To, ToURL: urlOf(s.nodes[mv.To]),
+				StartedAt: mv.StartedAt.UnixMilli(), Copying: s.moveCopying(mv)}
+		}
 		for _, m := range g.Members {
 			n := s.nodes[m.NodeID]
 			view.Members = append(view.Members, MemberView{NodeID: m.NodeID, URL: urlOf(n), State: m.State,
@@ -779,6 +833,7 @@ func (s *Service) Map() ClusterMap {
 		cm.Nodes = append(cm.Nodes, NodeView{ID: n.ID, URL: n.URL, Zone: n.Zone, Up: s.isUp(n),
 			CapacityBytes: n.CapacityBytes, FreeBytes: n.FreeBytes, LastSeen: n.LastSeen.UnixMilli(), Groups: groups})
 	}
+	cm.Balance = s.balanceView()
 	return cm
 }
 

@@ -22,6 +22,11 @@ type SyncInstruction struct {
 	ParityShards int      `json:"parity_shards,omitempty"`
 	Shard        int      `json:"shard,omitempty"`
 	Members      []string `json:"members,omitempty"`
+	// Move 면 계획된 대체(재균형, spec 12절)다: 그 자리의 옛 구성원(Members[Shard], 복제면 Source)이 살아 있으므로
+	// 소거 코드도 재구성하지 않고 옛 구성원의 조각을 그대로 복사한다. 옛 구성원에 닿지 못하면 재구성으로 넘어간다.
+	Move bool `json:"move,omitempty"`
+	// RateBytesPerSec 는 옮기는 복사의 초당 바이트 상한이다(0 이면 무제한). Move 일 때만
+	RateBytesPerSec int64 `json:"rate_bytes_per_sec,omitempty"`
 }
 
 // HeartbeatReply 는 하트비트에 대한 지시다.
@@ -35,6 +40,12 @@ func (s *Service) markSynced(n *Node, synced []uint32) error {
 	for _, id := range synced {
 		g := s.groups[id]
 		if g == nil {
+			continue
+		}
+		if g.Move != nil && g.Move.To == n.ID {
+			if err := s.completeMove(g); err != nil {
+				return err
+			}
 			continue
 		}
 		for i, m := range g.Members {
@@ -56,6 +67,13 @@ func (s *Service) replaceLostMembers() error {
 		for i, m := range g.Members {
 			n := s.nodes[m.NodeID]
 			if n != nil && now.Sub(n.LastSeen) <= s.cfg.ReplaceAfter {
+				continue
+			}
+			if g.Move != nil && g.Move.Position == i {
+				// 옮기던 자리의 옛 구성원을 잃었다 — 옮겨 받던 노드를 그대로 대체 구성원으로 올린다(이미 채우던 것을 잇는다)
+				if err := s.promoteMove(g); err != nil {
+					return err
+				}
 				continue
 			}
 			replacement := s.pickNodes(s.otherMembers(g, i), 1)
@@ -114,11 +132,19 @@ func (s *Service) instructionsFor(n *Node) HeartbeatReply {
 			}
 			reply.Sync = append(reply.Sync, in)
 		}
+		if mv := g.Move; mv != nil && mv.To == n.ID && s.moveCopying(mv) {
+			if in, ok := s.moveInstruction(g); ok {
+				reply.Sync = append(reply.Sync, in)
+			}
+		}
 	}
 	for id, count := range n.Groups {
 		g := s.groups[id]
 		if count == 0 || g == nil || s.isMember(g, n.ID) || !s.formerMembers[id][n.ID] {
 			continue
+		}
+		if g.Move != nil && g.Move.To == n.ID {
+			continue // 옮겨 받는 중인 노드다(옛 구성원 기록이 남았더라도 지우게 하지 않는다)
 		}
 		if s.fullyInSync(g) {
 			reply.DropGroups = append(reply.DropGroups, id)
@@ -173,16 +199,21 @@ func (s *Service) isMember(g *Group, nodeID string) bool {
 }
 
 // otherMembers 는 skip 번째를 뺀 구성원 노드들이다(대체 후보가 그들과 zone 이 겹치지 않게).
+// 옮기는 중이면 옮겨 받는 노드도 넣는다 — 그 노드가 같은 그룹의 다른 자리 대체로 뽑히지 않게.
 func (s *Service) otherMembers(g *Group, skip int) []*Node {
 	var out []*Node
-	for i, m := range g.Members {
+	ids := memberIDs(g)
+	if g.Move != nil && g.Move.Position != skip {
+		ids = append(ids, g.Move.To)
+	}
+	for i, id := range ids {
 		if i == skip {
 			continue
 		}
-		if n := s.nodes[m.NodeID]; n != nil {
+		if n := s.nodes[id]; n != nil {
 			out = append(out, n)
 		} else {
-			out = append(out, &Node{ID: m.NodeID})
+			out = append(out, &Node{ID: id})
 		}
 	}
 	return out
