@@ -40,7 +40,12 @@ type writePool struct {
 	vols   []*writeVolume
 	nextID uint32 // 새 볼륨 번호. 단조 증가 — 압축으로 지운 번호를 다시 쓰지 않는다(읽는 중인 옛 파일과 겹치지 않게)
 	closed bool
+	// queue 는 기다리는 쓰기(온 순서)다. 쉬는 볼륨은 그것이 들어가는 가장 앞의 기다리는 쓰기가 가져간다 — 깨우기는
+	// Broadcast 라 순서가 없고 새로 온 쓰기가 끼어들 수 있어, 그대로 두면 동시 쓰기 16 에서 p99 가 p50 의 200배였다(3-5 측정).
+	queue []*waiter
 }
+
+type waiter struct{ n int64 }
 
 // defaultWriteVolumes 는 코어 수의 로그다: max(1, ⌈log2 procs⌉). 16코어 → 4, 28코어 → 5.
 func defaultWriteVolumes(procs int) int {
@@ -70,13 +75,27 @@ func (s *Store) fits(v *writeVolume, n int64) bool {
 //  4. n 이 들어가는 볼륨이 쓰는 중이면 그것을 기다린다(처리량 우선 — 볼륨을 더 늘리지 않는다).
 //  5. 어디에도 안 들어간다(큰 needle): 거의 찬 볼륨이 쓰는 중이면 놓을 때 봉인하라고 표시하고 기다린다.
 //     거의 찬 볼륨이 없으면 쉬는 볼륨 중 가장 찬 것을 봉인한다. 모두 쓰는 중이면 기다린다.
+//
+// 기다림은 온 순서다: 쉬는 볼륨이라도 먼저 기다리던 쓰기의 needle 이 들어가면 그 쓰기에 양보한다(1 에서 빼고 4 로).
+// 먼저 온 쓰기에 안 들어가는 볼륨(작은 needle 만 들어가는 거의 찬 볼륨)은 뒤의 쓰기가 가져가도 된다.
 func (s *Store) acquireVolume(n int64) (*writeVolume, error) {
 	p := &s.pool
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	me := &waiter{n: n}
+	queued := false
+	defer func() {
+		if queued {
+			p.leaveQueue(me)
+		}
+	}()
 	for {
 		if p.closed {
 			return nil, ErrClosed
+		}
+		earlier := p.queue
+		if queued {
+			earlier = p.queue[:p.position(me)]
 		}
 		var best, nearFullIdle, fullestIdle, nearFullBusy *writeVolume
 		fitsBusy, sealPending := false, false
@@ -94,10 +113,12 @@ func (s *Store) acquireVolume(n int64) (*writeVolume, error) {
 				if nearFull && (nearFullBusy == nil || v.size > nearFullBusy.size) {
 					nearFullBusy = v
 				}
-			case s.fits(v, n):
+			case s.fits(v, n) && !s.wantedBy(v, earlier):
 				if best == nil || v.size > best.size {
 					best = v
 				}
+			case s.fits(v, n):
+				fitsBusy = true // 먼저 기다리던 쓰기의 몫이다
 			default:
 				if fullestIdle == nil || v.size > fullestIdle.size {
 					fullestIdle = v
@@ -132,7 +153,39 @@ func (s *Store) acquireVolume(n int64) (*writeVolume, error) {
 			}
 			continue
 		}
+		if !queued {
+			p.queue = append(p.queue, me)
+			queued = true
+		}
 		p.cond.Wait()
+	}
+}
+
+// wantedBy 는 waiters 중 v 에 들어가는 쓰기가 있는지 본다.
+func (s *Store) wantedBy(v *writeVolume, waiters []*waiter) bool {
+	for _, w := range waiters {
+		if s.fits(v, w.n) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *writePool) position(w *waiter) int {
+	for i, q := range p.queue {
+		if q == w {
+			return i
+		}
+	}
+	return len(p.queue)
+}
+
+// leaveQueue 는 기다림을 끝낸 쓰기를 줄에서 뺀다. 뒤의 쓰기가 이 쓰기에 양보하던 볼륨을 이제 가져갈 수 있으니 깨운다.
+func (p *writePool) leaveQueue(w *waiter) {
+	i := p.position(w)
+	p.queue = append(p.queue[:i], p.queue[i+1:]...)
+	if len(p.queue) > 0 {
+		p.cond.Broadcast()
 	}
 }
 

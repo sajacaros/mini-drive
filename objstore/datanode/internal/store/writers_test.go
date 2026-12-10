@@ -458,3 +458,68 @@ func TestWritersCompactionAndCloseTogether(t *testing.T) {
 	}
 	t.Logf("blob %d 개 확인", n)
 }
+
+// 기다리는 쓰기는 온 순서로 볼륨을 받는다(새로 온 쓰기가 끼어들지 못한다). 먼저 온 쓰기에 안 들어가는 볼륨은
+// 뒤의 쓰기가 먼저 가져가도 된다.
+func TestWaitersServedInArrivalOrder(t *testing.T) {
+	s := openT(t, t.TempDir(), Options{VolumeMax: 1 << 20, WriteVolumes: 1})
+	held, _ := s.acquireVolume(100)
+	queueLen := func() int {
+		s.pool.mu.Lock()
+		defer s.pool.mu.Unlock()
+		return len(s.pool.queue)
+	}
+	order := make(chan int, 5)
+	for i := 0; i < 5; i++ {
+		go func() {
+			v, err := s.acquireVolume(100)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			order <- i
+			s.releaseVolume(v, v.size)
+		}()
+		for queueLen() != i+1 { // 앞의 쓰기가 줄을 선 뒤에 다음 쓰기를 보낸다
+			time.Sleep(time.Millisecond)
+		}
+	}
+	s.releaseVolume(held, held.size)
+	for want := 0; want < 5; want++ {
+		if got := <-order; got != want {
+			t.Fatalf("%d 번째로 %d 가 받았다", want, got)
+		}
+	}
+}
+
+func TestLaterSmallWriterMayTakeVolumeEarlierCannotUse(t *testing.T) {
+	s := openT(t, t.TempDir(), Options{VolumeMax: 10000, WriteVolumes: 2, SealSlack: 100})
+	a, _ := s.acquireVolume(9000)
+	s.releaseVolume(a, 9000) // 볼륨 1: 남은 1000
+	b, _ := s.acquireVolume(5000)
+	if b.id != 2 {
+		t.Fatalf("b %d", b.id)
+	}
+	// 4900 은 2(쓰는 중, 남은 5000)에만 들어가 줄을 선다. 그 뒤에 온 500 은 1(남은 1000)에 들어가는데,
+	// 줄 앞의 4900 은 1 에 안 들어가므로 양보할 필요 없이 1 을 가져간다.
+	got := make(chan uint32)
+	go func() { v, _ := s.acquireVolume(4900); got <- v.id; s.releaseVolume(v, v.size) }()
+	for {
+		s.pool.mu.Lock()
+		n := len(s.pool.queue)
+		s.pool.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	small, err := s.acquireVolume(500)
+	if err != nil || small.id != 1 {
+		t.Fatalf("작은 쓰기 %v %v", small, err)
+	}
+	s.releaseVolume(small, 9548)
+	s.releaseVolume(b, 5000)
+	if id := <-got; id != 2 {
+		t.Fatalf("줄 선 쓰기 %d", id)
+	}
+}
