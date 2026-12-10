@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/sajacaros/mini-drive/objstore/datanode/internal/erasure"
 )
@@ -64,18 +65,18 @@ func Reconstruct(ctx context.Context, codec *erasure.Codec, fetch Fetcher, hints
 	sources := make([]io.ReadCloser, n)
 	opened := 0
 	var errs []error
-	// 닿는다고 알려진 조각부터, 모자랄 때만 닿지 않는다고 알려진 조각을 시도한다
-	var order []int
-	for _, wantHinted := range []bool{false, true} {
-		for j := 0; j < n; j++ {
-			if j != i && hints[j] == wantHinted {
-				order = append(order, j)
-			}
+	// 닿는다고 알려진 조각부터 하나씩, 모자랄 때만 닿지 않는다고 알려진 조각을 시도한다
+	var hinted []int
+	for j := 0; j < n; j++ {
+		if j == i {
+			continue
 		}
-	}
-	for _, j := range order {
+		if hints[j] {
+			hinted = append(hinted, j)
+			continue
+		}
 		if opened == k {
-			break
+			continue
 		}
 		rc, err := fetch(ctx, j, start, end)
 		if err != nil {
@@ -84,6 +85,32 @@ func Reconstruct(ctx context.Context, codec *erasure.Codec, fetch Fetcher, hints
 		}
 		sources[j] = rc
 		opened++
+	}
+	if opened < k && len(hinted) > 0 {
+		// 닿지 않는다고 알려진 조각은 대개 정말 닿지 않는다 — 하나씩 시도하면 연결 제한(2초)이 그 수만큼 쌓인다
+		// (E2E: 8+4 에서 조각 다섯을 잃으면 503 까지 8초). 한꺼번에 열고 필요한 만큼만 남긴다.
+		results := make([]io.ReadCloser, len(hinted))
+		failures := make([]error, len(hinted))
+		var wg sync.WaitGroup
+		for x, j := range hinted {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				results[x], failures[x] = fetch(ctx, j, start, end)
+			}()
+		}
+		wg.Wait()
+		for x, j := range hinted {
+			switch {
+			case failures[x] != nil:
+				errs = append(errs, fmt.Errorf("조각 %d: %w", j, failures[x]))
+			case opened < k:
+				sources[j] = results[x]
+				opened++
+			default:
+				results[x].Close() // 남는 조각
+			}
+		}
 	}
 	if opened < k {
 		closeAll(sources)
