@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -18,6 +19,10 @@ import (
 
 // RawHeader 가 붙은 GET 은 소거 코드 조각을 복원·조립하지 않고 이 노드가 가진 조각 바이트 그대로 준다.
 const RawHeader = "X-Objstore-Raw"
+
+// ShardIndexHeader 는 조각 바이트를 줄 때 그 조각의 번호다. 읽는 쪽은 기대한 번호와 다르면 그 조각을 쓰지 않는다 —
+// 구성원 자리가 바뀌었는데 노드에 다른 자리의 조각이 남아 있으면, 번호 없이 이어 붙이면 틀린 바이트를 200 으로 준다.
+const ShardIndexHeader = "X-Objstore-Shard-Index"
 
 // Fetcher 는 조각 shard 의 [start, end) 를 여는 함수다(로컬이거나 원격). 닿지 못하면 오류.
 type Fetcher func(ctx context.Context, shard int, start, end int64) (io.ReadCloser, error)
@@ -177,6 +182,10 @@ func RemoteFetcher(client *http.Client, token, blobID string, urls []string, sel
 		if res.StatusCode != http.StatusPartialContent && res.StatusCode != http.StatusOK {
 			res.Body.Close()
 			return nil, fmt.Errorf("%s: 조각 %d 읽기 %d", urls[shard], shard, res.StatusCode)
+		}
+		if got := res.Header.Get(ShardIndexHeader); got != strconv.Itoa(shard) {
+			res.Body.Close()
+			return nil, fmt.Errorf("%s: 조각 %d 를 기대했는데 조각 %q 를 가졌다", urls[shard], shard, got)
 		}
 		return res.Body, nil
 	}

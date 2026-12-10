@@ -246,12 +246,16 @@ func (s *Server) getErasure(w http.ResponseWriter, r *http.Request, b *store.Blo
 	}
 }
 
-// localShard 는 이 노드가 가진 조각을 여는 Fetcher 다.
+// localShard 는 이 노드가 가진 조각을 여는 Fetcher 다. 가진 조각이 기대한 번호가 아니면 쓰지 않는다.
 func (s *Server) localShard(id store.BlobID) ecio.Fetcher {
 	return func(ctx context.Context, shard int, start, end int64) (io.ReadCloser, error) {
 		b, err := s.store.Get(id)
 		if err != nil {
 			return nil, err
+		}
+		if b.Shard == nil || b.Shard.Index != shard {
+			b.Close()
+			return nil, fmt.Errorf("조각 %d 를 기대했는데 이 노드의 조각은 %+v 다", shard, b.Shard)
 		}
 		return readCloser{Reader: b.Range(start, end), close: b.Close}, nil
 	}

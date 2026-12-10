@@ -174,9 +174,19 @@ func (s *Syncer) pull(ctx context.Context, in SyncInstruction) (syncStats, error
 			if err != nil {
 				return st, err
 			}
-			if _, ok, err := s.store.Lookup(id); err != nil {
+			have, ok, err := s.store.Lookup(id)
+			if err != nil {
 				return st, err
-			} else if ok && (in.erasure() || s.sameCopy(id, b)) {
+			}
+			if ok && in.erasure() && (have.Shard == nil || have.Shard.Index != in.Shard) {
+				// 다른 자리의 조각이다 — 대체로 빠졌던 옛 구성원이 돌아와 같은 그룹의 다른 자리를 맡은 경우(E2E 에서 발견:
+				// 옛 조각 0 을 가진 노드가 자리 1 의 대체가 되어 조각 0 을 조각 1 로 내주었다). 지우고 이 자리 조각을 만든다.
+				if err := s.store.Delete(id); err != nil {
+					return st, err
+				}
+				ok = false
+			}
+			if ok && (in.erasure() || s.sameCopy(id, b)) {
 				st.skipped++
 				continue
 			}

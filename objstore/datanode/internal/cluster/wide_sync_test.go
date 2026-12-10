@@ -134,3 +134,45 @@ func TestWideRebuildRejectsMismatchedInstruction(t *testing.T) {
 		t.Fatal("8+4 지시에 구성원 6개를 받아들였다")
 	}
 }
+
+// 대체로 빠졌던 옛 구성원이 돌아와 같은 그룹의 다른 자리 대체가 되면, 남아 있던 옛 조각(다른 번호)을 건너뛰지 않고
+// 그 자리 조각을 새로 만든다(E2E 에서 발견: 조각 0 을 가진 노드가 자리 1 을 맡아 조각 0 바이트를 조각 1 로 내주었다).
+func TestReturningMemberInAnotherPositionRebuildsThatShard(t *testing.T) {
+	nodes := make([]ecNode, 12)
+	for i := range nodes {
+		nodes[i] = startECNode(t)
+	}
+	data := make([]byte, 3<<20+11)
+	rand.Read(data)
+	res := ecRequestCode(t, "PUT", nodes[0].srv.URL+"/blobs?group=8", data, urlsOf(nodes), "8+4")
+	var pr struct {
+		BlobID string `json:"blob_id"`
+	}
+	json.NewDecoder(res.Body).Decode(&pr)
+	id, _ := store.ParseBlobID(pr.BlobID)
+	want1 := shardBytes(t, nodes[1].store, id)
+
+	// 자리 0 은 이미 다른 노드(spare)가 맡았고, 옛 자리 0 노드(nodes[0], 조각 0 을 아직 가짐)가 자리 1 의 대체가 된다
+	spare := startECNode(t)
+	members := urlsOf(nodes)
+	members[0] = spare.srv.URL
+	sy0 := NewSyncer(spare.store, "secret", slog.New(slog.DiscardHandler))
+	sy0.Apply(context.Background(), HeartbeatReply{Sync: []SyncInstruction{{Group: 8, Source: nodes[2].srv.URL,
+		Scheme: "ec", DataShards: 8, ParityShards: 4, Shard: 0, Members: members}}})
+	waitSynced(t, sy0, 8)
+	nodes[1].srv.Close()
+	members[1] = nodes[0].srv.URL
+	sy := NewSyncer(nodes[0].store, "secret", slog.New(slog.DiscardHandler))
+	sy.Apply(context.Background(), HeartbeatReply{Sync: []SyncInstruction{{Group: 8, Source: nodes[2].srv.URL,
+		Scheme: "ec", DataShards: 8, ParityShards: 4, Shard: 1, Members: members}}})
+	waitSynced(t, sy, 8)
+
+	if got := shardBytes(t, nodes[0].store, id); !bytes.Equal(got, want1) {
+		t.Fatal("자리 1 의 조각이 원래 조각 1 과 다르다(옛 조각 0 을 그대로 두었다)")
+	}
+	res = ecRequestCode(t, "GET", nodes[5].srv.URL+"/blobs/"+id.String(), nil, members, "8+4")
+	got, _ := io.ReadAll(res.Body)
+	if res.StatusCode != 200 || !bytes.Equal(got, data) {
+		t.Fatalf("읽기 %d 같음=%v", res.StatusCode, bytes.Equal(got, data))
+	}
+}

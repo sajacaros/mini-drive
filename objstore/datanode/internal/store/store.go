@@ -589,14 +589,17 @@ func (c *crcReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// Lookup 은 살아 있고 손상되지 않은 사본이 있는지와 그 크기·CRC 를 본다(재복제가 이미 가진 blob 을 건너뛸 때).
+// Lookup 은 살아 있고 손상되지 않은 사본이 있는지와 그 크기·CRC·조각 정체를 본다(재복제가 이미 가진 blob 을 건너뛸 때).
 func (s *Store) Lookup(id BlobID) (BlobMeta, bool, error) {
 	meta := BlobMeta{ID: id}
-	err := s.db.QueryRow(`SELECT length, crc32c FROM blobs WHERE blob_id = ? AND deleted_at IS NULL AND corrupt_at IS NULL`,
-		id.String()).Scan(&meta.Size, &meta.CRC32C)
+	var index, logical sql.NullInt64
+	err := s.db.QueryRow(`SELECT length, crc32c, shard_index, logical_size FROM blobs
+		WHERE blob_id = ? AND deleted_at IS NULL AND corrupt_at IS NULL`,
+		id.String()).Scan(&meta.Size, &meta.CRC32C, &index, &logical)
 	if errors.Is(err, sql.ErrNoRows) {
 		return meta, false, nil
 	}
+	meta.Shard = shardFrom(index, logical)
 	return meta, err == nil, err
 }
 

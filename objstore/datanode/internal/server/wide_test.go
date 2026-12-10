@@ -100,3 +100,22 @@ func TestErasureRequiresCodeMatchingShardCount(t *testing.T) {
 		t.Fatalf("6+6 %d", res.StatusCode)
 	}
 }
+
+// 구성원 자리에 다른 번호의 조각을 가진 노드가 있으면(자리가 바뀐 뒤 남은 옛 조각) 그 조각을 쓰지 않고 복원한다 —
+// 번호 없이 이어 붙이면 틀린 바이트를 200 으로 준다.
+func TestErasureReadIgnoresShardOfAnotherPosition(t *testing.T) {
+	nodes := startNodes(t, 12)
+	data := payload(2<<20 + 9)
+	res := do(t, "PUT", nodes[0].srv.URL+"/blobs?group=11", data,
+		map[string]string{ShardsHeader: shardsHeader(nodes), CodeHeader: "8+4"})
+	var pr putResponse
+	json.NewDecoder(res.Body).Decode(&pr)
+	members := append([]node{}, nodes...)
+	members[1] = nodes[0] // 자리 1 에 조각 0 을 가진 노드
+	for _, via := range []int{0, 1, 4} {
+		got, status := ecGetCode(t, members[via], members, "8+4", pr.BlobID, "")
+		if status != 200 || !bytes.Equal(got, data) {
+			t.Fatalf("경유 %d: %d 같음=%v", via, status, bytes.Equal(got, data))
+		}
+	}
+}
