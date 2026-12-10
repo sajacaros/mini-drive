@@ -61,8 +61,11 @@ type Config struct {
 	ProbeTimeout time.Duration
 	// Probe 는 확인 탐침이다: 닿으면 nil. 비우면 url+"/health" GET 이 200 인지 본다(테스트에서 바꾼다).
 	Probe func(ctx context.Context, url string) error
-	Now   func() time.Time
-	Log   *slog.Logger
+	// WriteCooldown 은 쓰기 실패 보고에 그룹이 실려 오면 그 그룹을 쓰기 배정에서 빼 두는 시간이다(spec 13절).
+	// 노드 의심(탐침을 거침)과 별개다 — 주·부 노드 사이만 끊겨 탐침은 성공해도 그 그룹의 쓰기는 실패하므로. 기본 5s
+	WriteCooldown time.Duration
+	Now           func() time.Time
+	Log           *slog.Logger
 }
 
 func (c *Config) fill() {
@@ -98,6 +101,9 @@ func (c *Config) fill() {
 	}
 	if c.ProbeTimeout <= 0 {
 		c.ProbeTimeout = time.Second
+	}
+	if c.WriteCooldown <= 0 {
+		c.WriteCooldown = 5 * time.Second
 	}
 	if c.Probe == nil {
 		c.Probe = healthProbe
@@ -228,6 +234,8 @@ type Service struct {
 	lastRebalance time.Time
 	// probes 는 진행 중인 확인 탐침이다(노드 id → 탐침). 같은 노드에 대한 보고는 하나의 탐침을 함께 기다린다.
 	probes map[string]*probeCall
+	// cooling 은 쓰기 실패로 쉬는 그룹이다(그룹 id → 쉼이 끝나는 시각). 메모리에만 둔다
+	cooling map[uint32]time.Time
 }
 
 func Open(path string, cfg Config) (*Service, error) {
@@ -265,7 +273,8 @@ CREATE TABLE IF NOT EXISTS moves (group_id INTEGER PRIMARY KEY, position INTEGER
 		}
 	}
 	s := &Service{cfg: cfg, db: db, started: cfg.Now(), nodes: map[string]*Node{}, groups: map[uint32]*Group{},
-		formerMembers: map[uint32]map[string]bool{}, probes: map[string]*probeCall{}}
+		formerMembers: map[uint32]map[string]bool{}, probes: map[string]*probeCall{},
+		cooling: map[uint32]time.Time{}}
 	if err := s.load(); err != nil {
 		db.Close()
 		return nil, err
@@ -671,12 +680,36 @@ func (s *Service) writable(g *Group) bool {
 	if len(g.Members) < s.groupSize(g) || g.Move != nil {
 		return false // 구성원이 모자라거나, 옮기는 중이다(새 구성원이 목록을 다 받을 때까지 그룹을 얼린다)
 	}
+	if s.cfg.Now().Before(s.cooling[g.ID]) {
+		return false // 쓰기 실패로 쉬는 중이다(CoolGroup)
+	}
 	for _, m := range g.Members {
 		n := s.nodes[m.NodeID]
 		if m.State != InSync || !s.isUp(n) || s.suspected(n) {
 			return false
 		}
 	}
+	return true
+}
+
+// CoolGroup 은 그룹 id 의 쓰기가 실패했다는 보고다. 탐침과 상관없이 WriteCooldown 동안 쓰기 배정에서 뺀다.
+// 쓰기 배정에만 쓴다 — 읽기·대체·재균형은 보지 않는다. 쉼이 끝나면 저절로 돌아오고, 또 실패하면 다시 건다.
+// 모르는 그룹이면 거짓.
+func (s *Service) CoolGroup(id uint32, reporter string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.groups[id] == nil {
+		return false
+	}
+	until := s.cfg.Now().Add(s.cfg.WriteCooldown)
+	s.cooling[id] = until
+	for g, t := range s.cooling { // 끝난 쉼은 버린다
+		if !s.cfg.Now().Before(t) {
+			delete(s.cooling, g)
+		}
+	}
+	s.cfg.Log.Warn("쓰기 실패 보고 — 그룹을 잠깐 쓰기 배정에서 뺀다", "group", id, "reporter", reporter,
+		"cooldown", s.cfg.WriteCooldown.String())
 	return true
 }
 

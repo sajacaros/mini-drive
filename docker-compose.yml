@@ -245,6 +245,8 @@ services:
       # 의심 보고(spec 13절): API·데이터 노드가 어떤 노드에 닿지 못했다고 알리면 그 노드의 /health 를 이 시간 안에
       # 직접 찔러 보고, 배치 서비스도 닿지 못할 때만 다음 하트비트까지 의심(쓰기에서 빼고 읽기에서 뒤로)으로 표시한다
       PLACEMENT_PROBE_TIMEOUT: ${PLACEMENT_PROBE_TIMEOUT:-1s}
+      # 쓰기 실패 보고는 탐침과 상관없이 그 그룹을 이 시간 동안 쓰기 배정에서 뺀다(그룹 쉼 — 주·부 사이만 끊긴 경우)
+      PLACEMENT_WRITE_COOLDOWN: ${PLACEMENT_WRITE_COOLDOWN:-5s}
     volumes:
       - objstore_placement:/data
     healthcheck:

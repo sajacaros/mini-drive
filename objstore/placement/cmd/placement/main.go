@@ -22,6 +22,7 @@
 //	PLACEMENT_REBALANCE_DRAIN 옮기기를 정한 뒤 복사를 시작하기까지 기다림(진행 중인 쓰기가 끝나게), 기본 30s
 //	PLACEMENT_REBALANCE_RATE  옮기는 복사의 초당 바이트 상한(데이터 노드가 지킨다), 기본 33554432(32 MiB/s), -1 이면 무제한
 //	PLACEMENT_PROBE_TIMEOUT   의심 보고를 받으면 그 노드의 /health 를 직접 찔러 보는 제한 시간(spec 13절), 기본 1s
+//	PLACEMENT_WRITE_COOLDOWN  쓰기 실패 보고(그룹 실림)면 그 그룹을 쓰기 배정에서 빼 두는 시간(spec 13절), 기본 5s
 package main
 
 import (
@@ -126,6 +127,9 @@ func serve(log *slog.Logger) error {
 	}
 	if cfg.ProbeTimeout, err = time.ParseDuration(env("PLACEMENT_PROBE_TIMEOUT", "1s")); err != nil {
 		return fmt.Errorf("PLACEMENT_PROBE_TIMEOUT: %w", err)
+	}
+	if cfg.WriteCooldown, err = time.ParseDuration(env("PLACEMENT_WRITE_COOLDOWN", "5s")); err != nil {
+		return fmt.Errorf("PLACEMENT_WRITE_COOLDOWN: %w", err)
 	}
 	dir := env("PLACEMENT_DATA_DIR", "/data")
 	if err := os.MkdirAll(dir, 0o755); err != nil {

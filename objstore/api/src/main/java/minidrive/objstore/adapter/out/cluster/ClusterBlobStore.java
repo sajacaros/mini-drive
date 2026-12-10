@@ -50,11 +50,19 @@ class ClusterBlobStore implements BlobStore {
 
     @Override
     public BlobId put(InputStream content, long length) {
+        PlacementClient.Assignment target;
         try {
-            return nodes.putPrimary(placement.assign(length), content, length);
+            target = placement.assign(length);
+        } catch (NodeUnavailableException e) {
+            map.refresh();
+            throw unavailable("blob 저장 실패: " + e.getMessage(), e);
+        }
+        try {
+            return nodes.putPrimary(target, content, length);
         } catch (NodeUnavailableException e) {
             if (!e.failedNodes().isEmpty()) {
-                placement.suspect(e.failedNodes()); // 다음 쓰기부터 그 노드가 든 그룹을 피한다
+                // 다음 쓰기부터 그 그룹을 잠깐 피한다(그룹 쉼) — 노드 의심은 배치 서비스가 확인한 뒤에만(spec 13절)
+                placement.reportWriteFailure(target.group(), e.failedNodes());
             }
             map.refresh();
             throw unavailable("blob 저장 실패: " + e.getMessage(), e);

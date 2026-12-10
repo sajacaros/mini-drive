@@ -242,3 +242,77 @@ func TestHealthProbe(t *testing.T) {
 		t.Fatal("닫힌 노드가 닿는다고 한다")
 	}
 }
+
+// 주·부 노드 사이만 끊긴 쓰기 실패: 탐침은 성공해 노드는 의심받지 않지만, 그룹은 쉼 동안 쓰기 배정에서 빠지고
+// 쓰기는 다른 그룹으로 간다. 쉼이 끝나면 돌아온다.
+func TestWriteFailureCoolsGroupEvenWhenProbeSucceeds(t *testing.T) {
+	s, clock, _ := suspectCluster(t, Config{DesiredGroups: 2, WriteCooldown: 5 * time.Second})
+	beat(t, s, "dn4", "d", nil) // 그룹 2 를 위해 노드를 더
+	for _, n := range [][2]string{{"dn1", "a"}, {"dn2", "b"}, {"dn3", "c"}} {
+		beat(t, s, n[0], n[1], nil)
+	}
+	if len(s.Map().Groups) != 2 {
+		t.Fatalf("그룹 %d개", len(s.Map().Groups))
+	}
+	if !s.CoolGroup(1, "api") || s.CoolGroup(99, "api") {
+		t.Fatal("알려진 그룹만 쉬게 한다")
+	}
+	if s.Report("api", []string{"http://dn2"}) != 0 || memberSuspect(s, "dn2") {
+		t.Fatal("탐침이 성공했는데 노드를 의심했다")
+	}
+	for i := 0; i < 6; i++ {
+		a, err := s.Assign(0)
+		if err != nil || a.Group == 1 {
+			t.Fatalf("쉬는 그룹에 배정했다 %+v %v", a, err)
+		}
+	}
+	if s.Map().Groups[0].Writable {
+		t.Fatal("맵에 쓰기 가능으로 보인다")
+	}
+	clock.advance(5 * time.Second)
+	seen := map[uint32]bool{}
+	for i := 0; i < 4; i++ {
+		a, _ := s.Assign(0)
+		seen[a.Group] = true
+	}
+	if !seen[1] {
+		t.Fatal("쉼이 끝났는데 돌아오지 않았다")
+	}
+	// 또 실패하면 다시 쉰다
+	s.CoolGroup(1, "api")
+	if a, _ := s.Assign(0); a.Group == 1 {
+		t.Fatal("다시 건 쉼이 듣지 않는다")
+	}
+}
+
+// 읽기 경로의 보고(그룹 없음)는 그룹을 쉬게 하지 않는다. HTTP 본문의 group 만 쉼을 건다.
+func TestHTTPSuspectGroupCoolsOnlyWithGroup(t *testing.T) {
+	s, _, _ := suspectCluster(t, Config{})
+	ts := httptest.NewServer(Handler(s, "secret", slog.New(slog.DiscardHandler)))
+	defer ts.Close()
+	post := func(body string) map[string]any {
+		req, _ := http.NewRequest("POST", ts.URL+"/suspect", bytes.NewBufferString(body))
+		req.Header.Set(TokenHeader, "secret")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var out map[string]any
+		json.NewDecoder(res.Body).Decode(&out)
+		return out
+	}
+	post(`{"urls":["http://dn2"],"reporter":"dn5"}`)
+	if _, err := s.Assign(0); err != nil {
+		t.Fatalf("읽기 보고가 그룹을 쉬게 했다: %v", err)
+	}
+	if out := post(`{"urls":["http://dn2"],"reporter":"api","group":1}`); out["cooled"] != true || out["suspected"] != float64(0) {
+		t.Fatalf("%v", out)
+	}
+	if _, err := s.Assign(0); !errors.Is(err, ErrNoWritableGroup) {
+		t.Fatalf("쓰기 실패 보고 뒤에도 그룹 1 에 배정했다: %v", err)
+	}
+	if memberSuspect(s, "dn2") {
+		t.Fatal("탐침이 성공했는데 의심했다")
+	}
+}

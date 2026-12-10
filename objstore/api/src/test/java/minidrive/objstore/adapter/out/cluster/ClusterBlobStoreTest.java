@@ -55,9 +55,16 @@ class ClusterBlobStoreTest {
         void suspect(List<String> nodeUrls) {
             suspected.addAll(nodeUrls);
         }
+
+        @Override
+        void reportWriteFailure(int group, List<String> nodeUrls) {
+            cooledGroups.add(group);
+            suspected.addAll(nodeUrls);
+        }
     };
 
     private final List<String> suspected = new ArrayList<>();
+    private final List<Integer> cooledGroups = new ArrayList<>();
     private final List<String> ecSuspected = new ArrayList<>();
     private int mapFetches;
     private final List<Long> assignedSizes = new ArrayList<>();
@@ -189,6 +196,15 @@ class ClusterBlobStoreTest {
                 .isInstanceOfSatisfying(ObjstoreException.class,
                         e -> assertThat(e.type()).isEqualTo(ErrorType.STORAGE_UNAVAILABLE));
         assertThat(suspected).containsExactly("http://e");
+        assertThat(cooledGroups).as("쓰기 실패는 그룹 쉼을 함께 건다").containsExactly(2);
+    }
+
+    @Test
+    void 읽기_실패_보고는_그룹_쉼을_걸지_않는다() throws IOException {
+        downNodes.add("http://c");
+        store.open(segmentIn(1)).close();
+        assertThat(suspected).containsExactly("http://c");
+        assertThat(cooledGroups).isEmpty();
     }
 
     @Test
