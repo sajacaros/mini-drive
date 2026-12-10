@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -29,6 +30,12 @@ type SyncInstruction struct {
 	ParityShards int      `json:"parity_shards,omitempty"`
 	Shard        int      `json:"shard,omitempty"`
 	Members      []string `json:"members,omitempty"`
+	// Move 면 계획된 대체(재균형, spec 12절)다. 그 자리의 옛 구성원(소거 코드면 Members[Shard], 복제면 Source)이
+	// 살아 있으므로 소거 코드도 재구성(k 배 읽기)하지 않고 옛 구성원의 조각을 그대로 복사한다(1 배). 옛 구성원에
+	// 닿지 못하거나 다른 자리의 조각을 내주면 재구성으로 넘어간다.
+	Move bool `json:"move,omitempty"`
+	// RateBytesPerSec 는 옮기는 복사의 초당 바이트 상한이다(0 이면 무제한) — 평소 읽기·쓰기를 방해하지 않게
+	RateBytesPerSec int64 `json:"rate_bytes_per_sec,omitempty"`
 }
 
 func (in SyncInstruction) erasure() bool { return in.Scheme == "ec" }
@@ -45,6 +52,8 @@ type Syncer struct {
 
 	mu   sync.Mutex
 	jobs map[uint32]*syncJob
+	// moveRate 는 옮기는 복사(Move 지시)가 함께 나눠 쓰는 속도 상한이다
+	moveRate *throttle
 }
 
 type syncJob struct {
@@ -59,7 +68,7 @@ const syncPage = 500
 
 func NewSyncer(st *store.Store, token string, log *slog.Logger) *Syncer {
 	return &Syncer{store: st, token: token, log: log, jobs: map[uint32]*syncJob{},
-		client: &http.Client{Transport: ecio.NewClusterTransport()}}
+		client: &http.Client{Transport: ecio.NewClusterTransport()}, moveRate: &throttle{}}
 }
 
 // Apply 는 하트비트 응답을 반영한다. 지시가 같으면 이어 가고, 출처가 바뀌었거나 실패했으면 다시 시작한다.
@@ -79,6 +88,9 @@ func (s *Syncer) Apply(ctx context.Context, reply HeartbeatReply) {
 	wanted := map[uint32]bool{}
 	for _, in := range reply.Sync {
 		wanted[in.Group] = true
+		if in.Move {
+			s.moveRate.setRate(in.RateBytesPerSec)
+		}
 		j := s.jobs[in.Group]
 		if j != nil && j.source == in.Source && !j.failed {
 			continue
@@ -127,9 +139,9 @@ func (s *Syncer) run(ctx context.Context, group uint32, j *syncJob) {
 		return
 	}
 	j.done = true
-	s.log.Info("재복제 완료", "group", group, "scheme", schemeName(j.in), "source", j.source,
+	s.log.Info("재복제 완료", "group", group, "scheme", schemeName(j.in), "source", j.source, "move", j.in.Move,
 		"blobs_total", stats.copied+stats.skipped,
-		"copied", stats.copied, "skipped", stats.skipped,
+		"copied", stats.copied, "skipped", stats.skipped, "direct_shards", stats.direct, "rebuilt_shards", stats.rebuilt,
 		"stored_bytes", stats.stored, "fetched_bytes", stats.fetched, // 복구 비용: 저장한 양 대비 읽어 온 양
 		"took", time.Since(started).Round(time.Millisecond).String())
 }
@@ -148,11 +160,13 @@ type listedBlob struct {
 	BlobID      string `json:"blob_id"`
 	Size        int64  `json:"size"`
 	CRC32C      uint32 `json:"crc32c"`
+	Shard       *int   `json:"shard,omitempty"`
 	LogicalSize *int64 `json:"logical_size,omitempty"`
 }
 
 type syncStats struct {
 	copied, skipped int
+	direct, rebuilt int // 소거 코드: 옛 구성원에서 그대로 복사한 조각 / 재구성한 조각
 	stored, fetched int64
 	// unreachable 는 이번 재구성에서 닿지 못한 조각 자리다. 다음 blob 부터는 마지막에(한꺼번에) 시도한다 —
 	// 함께 내려간 구성원에 blob 마다 연결 제한(2초)을 기다리지 않게(E2E: 4+2 에서 구성원 둘이 내려간 채 재구성하면
@@ -194,10 +208,13 @@ func (s *Syncer) pull(ctx context.Context, in SyncInstruction) (syncStats, error
 				st.skipped++
 				continue
 			}
-			if in.erasure() {
+			switch {
+			case in.erasure() && in.Move:
+				err = s.moveShard(ctx, in, id, b, &st)
+			case in.erasure():
 				err = s.rebuildShard(ctx, in, id, b, &st)
-			} else {
-				err = s.copy(ctx, in.Source, in.Group, id, b, &st)
+			default:
+				err = s.copy(ctx, in.Source, in.Group, id, b, in.Move, &st)
 			}
 			if err != nil {
 				return st, err
@@ -238,13 +255,135 @@ func (s *Syncer) rebuildShard(ctx context.Context, in SyncInstruction, id store.
 		return fmt.Errorf("blob %s 조각 %d 재구성: %w", id, in.Shard, err)
 	}
 	defer rc.Close()
-	if _, err := s.store.PutWithID(in.Group, id, rc, shardSize, nil,
+	if _, err := s.store.PutWithID(in.Group, id, s.limited(ctx, in, rc), shardSize, nil,
 		&store.Shard{Index: in.Shard, LogicalSize: *b.LogicalSize, DataShards: codec.DataShards(),
 			ParityShards: codec.ParityShards()}); err != nil {
 		return fmt.Errorf("blob %s 조각 저장: %w", id, err)
 	}
 	st.stored += shardSize
+	st.rebuilt++
 	return nil
+}
+
+// moveShard 는 계획된 대체에서 옛 구성원(Members[Shard])의 조각을 그대로 복사한다 — 조각 하나에 그 조각만큼만 읽는다
+// (재구성은 k 배). 읽는 쪽은 응답의 조각 번호(X-Objstore-Shard-Index)가 이 자리와 같을 때만 쓰고, 목록을 옛 구성원에서
+// 뽑았으면 그 CRC 와도 대조한다(3-4 의 함정 — 다른 자리 조각을 이 자리 조각으로 쓰면 틀린 바이트를 200 으로 준다).
+// 옛 구성원에 닿지 못하거나 도중에 끊기거나 번호·CRC 가 다르면 이 blob 은 재구성하고, 닿지 못한 뒤로는 다음 blob 부터
+// 바로 재구성한다(blob 마다 연결 제한을 기다리지 않게).
+func (s *Syncer) moveShard(ctx context.Context, in SyncInstruction, id store.BlobID, b listedBlob, st *syncStats) error {
+	if b.LogicalSize == nil {
+		return fmt.Errorf("blob %s: 출처 목록에 원래 크기가 없다(소거 코드 조각이 아니다)", id)
+	}
+	codec, err := ecio.CodecFor(in.DataShards, in.ParityShards)
+	if err != nil {
+		return err
+	}
+	if len(in.Members) != codec.TotalShards() || in.Shard < 0 || in.Shard >= codec.TotalShards() {
+		return fmt.Errorf("그룹 %d: 부호 %s 에 구성원 %d 개·조각 %d 가 맞지 않다", in.Group, ecio.FormatCode(codec),
+			len(in.Members), in.Shard)
+	}
+	if st.unreachable == nil {
+		st.unreachable = ecio.Hints{}
+	}
+	if !st.unreachable[in.Shard] {
+		shardSize := erasure.ShardSize(*b.LogicalSize, codec.DataShards())
+		var crc *uint32
+		if strings.TrimRight(in.Source, "/") == strings.TrimRight(in.Members[in.Shard], "/") && b.Shard != nil &&
+			*b.Shard == in.Shard {
+			c := b.CRC32C // 목록이 옛 구성원의 것이고 그 조각이 이 자리다 — 그 CRC 가 곧 받을 바이트의 CRC
+			crc = &c
+		}
+		fetch := countingFetcher(ecio.RemoteFetcher(s.client, s.token, id.String(), in.Members, -1, nil), &st.fetched,
+			st.unreachable)
+		rc, err := fetch(ctx, in.Shard, 0, shardSize)
+		if err == nil {
+			_, err = s.store.PutWithID(in.Group, id, s.limited(ctx, in, rc), shardSize, crc,
+				&store.Shard{Index: in.Shard, LogicalSize: *b.LogicalSize, DataShards: codec.DataShards(),
+					ParityShards: codec.ParityShards()})
+			rc.Close()
+			if err == nil {
+				st.stored += shardSize
+				st.direct++
+				return nil
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			st.unreachable[in.Shard] = true // 도중에 끊겼거나 내용이 다르다 — 옛 구성원을 더 믿지 않는다
+		}
+		s.log.Warn("옛 구성원에서 조각을 복사하지 못해 재구성으로 넘어간다", "group", in.Group, "blob", id.String(),
+			"shard", in.Shard, "old_member", in.Members[in.Shard], "err", err)
+	}
+	return s.rebuildShard(ctx, in, id, b, st)
+}
+
+// limited 는 옮기는 복사(Move)면 속도 상한을 건 reader 를 준다.
+func (s *Syncer) limited(ctx context.Context, in SyncInstruction, r io.Reader) io.Reader {
+	if !in.Move {
+		return r
+	}
+	return &throttledReader{ctx: ctx, r: r, t: s.moveRate}
+}
+
+// throttle 은 초당 바이트 상한이다. 읽은 만큼 "다음에 읽어도 되는 시각"을 미루고, 그 시각이 burst 보다 멀면 잔다.
+// 여러 작업이 나눠 쓰면 합이 상한을 지킨다.
+type throttle struct {
+	mu   sync.Mutex
+	rate int64
+	next time.Time
+}
+
+const throttleBurst = 50 * time.Millisecond
+
+func (t *throttle) setRate(rate int64) {
+	t.mu.Lock()
+	t.rate = rate
+	t.mu.Unlock()
+}
+
+func (t *throttle) wait(ctx context.Context, n int) error {
+	t.mu.Lock()
+	if t.rate <= 0 {
+		t.mu.Unlock()
+		return nil
+	}
+	now := time.Now()
+	if t.next.Before(now) {
+		t.next = now
+	}
+	t.next = t.next.Add(time.Duration(float64(n) / float64(t.rate) * float64(time.Second)))
+	d := t.next.Sub(now) - throttleBurst
+	t.mu.Unlock()
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+type throttledReader struct {
+	ctx context.Context
+	r   io.Reader
+	t   *throttle
+}
+
+func (r *throttledReader) Read(p []byte) (int, error) {
+	if len(p) > 64<<10 {
+		p = p[:64<<10] // 한 번에 크게 읽고 오래 자지 않게
+	}
+	n, err := r.r.Read(p)
+	if n > 0 {
+		if werr := r.t.wait(r.ctx, n); werr != nil {
+			return n, werr
+		}
+	}
+	return n, err
 }
 
 // countingFetcher 는 읽어 온 바이트를 세고(복구 비용 측정) 닿지 못한 조각 자리를 적는다. 한꺼번에 불릴 수 있다.
@@ -280,7 +419,8 @@ func (s *Syncer) list(ctx context.Context, source string, group uint32, after st
 	return body.Blobs, nil
 }
 
-func (s *Syncer) copy(ctx context.Context, source string, group uint32, id store.BlobID, b listedBlob, st *syncStats) error {
+func (s *Syncer) copy(ctx context.Context, source string, group uint32, id store.BlobID, b listedBlob, move bool,
+	st *syncStats) error {
 	res, err := s.do(ctx, http.MethodGet, source+"/blobs/"+id.String())
 	if errors.Is(err, errGone) {
 		return nil // 목록을 뽑은 뒤 지워졌다 — 채울 필요가 없다
@@ -290,7 +430,11 @@ func (s *Syncer) copy(ctx context.Context, source string, group uint32, id store
 	}
 	defer res.Body.Close()
 	crc := b.CRC32C
-	if _, err := s.store.PutWithID(group, id, res.Body, b.Size, &crc, nil); err != nil {
+	body := io.Reader(res.Body)
+	if move {
+		body = &throttledReader{ctx: ctx, r: res.Body, t: s.moveRate}
+	}
+	if _, err := s.store.PutWithID(group, id, body, b.Size, &crc, nil); err != nil {
 		return fmt.Errorf("blob %s 저장: %w", id, err)
 	}
 	st.stored += b.Size
