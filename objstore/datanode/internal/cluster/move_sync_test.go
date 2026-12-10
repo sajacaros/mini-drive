@@ -212,3 +212,64 @@ func TestMoveCopyIsRateLimited(t *testing.T) {
 	}
 	t.Logf("옮기기 2 MiB @ 4 MiB/s: %v", took.Round(time.Millisecond))
 }
+
+// 옛 노드가 본문 도중에 멈추면(죽은 컨테이너처럼 끊김도 오지 않음) 기다리지 않고 재구성으로 넘어간다.
+// E2E 에서 찾음: 옮기던 옛 노드를 죽이자 본문 읽기가 TCP 가 포기할 때까지 30초 멈췄다.
+func TestMoveDoesNotHangOnStalledOldMember(t *testing.T) {
+	nodes := make([]ecNode, 6)
+	for i := range nodes {
+		nodes[i] = startECNode(t)
+	}
+	ids := putEC(t, nodes, 9, "4+2", 2<<20, 2<<20+9)
+	const position = 3
+	h := server.New(nodes[position].store, "secret", slog.New(slog.DiscardHandler))
+	release := make(chan struct{})
+	stalled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(ecio.RawHeader) != "" {
+			h.ServeHTTP(&stallWriter{ResponseWriter: w, left: 4096, release: release}, r)
+			return
+		}
+		h.ServeHTTP(w, r)
+	}))
+	t.Cleanup(func() { close(release); stalled.Close() })
+	members := urlsOf(nodes)
+	members[position] = stalled.URL
+	target := startECNode(t)
+	sy := NewSyncer(target.store, "secret", slog.New(slog.DiscardHandler))
+	sy.stallTimeout = 300 * time.Millisecond
+	began := time.Now()
+	st, err := sy.pull(context.Background(), SyncInstruction{Group: 9, Source: nodes[0].srv.URL, Scheme: "ec",
+		DataShards: 4, ParityShards: 2, Shard: position, Members: members, Move: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(began); took > 3*time.Second {
+		t.Fatalf("멈춘 옛 노드를 기다렸다 %v", took)
+	}
+	if st.direct != 0 || st.rebuilt != len(ids) {
+		t.Fatalf("%+v", st)
+	}
+	for _, id := range ids {
+		if !bytes.Equal(shardBytes(t, target.store, id), shardBytes(t, nodes[position].store, id)) {
+			t.Fatalf("조각이 다르다 (%s)", id)
+		}
+	}
+}
+
+// stallWriter 는 left 바이트를 보낸 뒤 release 가 닫힐 때까지 멈춘다.
+type stallWriter struct {
+	http.ResponseWriter
+	left    int
+	release chan struct{}
+}
+
+func (w *stallWriter) Write(p []byte) (int, error) {
+	if len(p) > w.left {
+		w.ResponseWriter.Write(p[:w.left])
+		w.ResponseWriter.(http.Flusher).Flush()
+		<-w.release
+		panic(http.ErrAbortHandler)
+	}
+	w.left -= len(p)
+	return w.ResponseWriter.Write(p)
+}

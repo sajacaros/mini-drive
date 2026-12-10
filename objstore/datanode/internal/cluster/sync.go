@@ -54,6 +54,37 @@ type Syncer struct {
 	jobs map[uint32]*syncJob
 	// moveRate 는 옮기는 복사(Move 지시)가 함께 나눠 쓰는 속도 상한이다
 	moveRate *throttle
+	// stallTimeout 동안 본문이 한 바이트도 오지 않으면 그 요청을 끊는다(기본 10초)
+	stallTimeout time.Duration
+}
+
+// 출처가 본문 도중에 죽으면(컨테이너가 사라져 RST 도 오지 않음) 읽기가 TCP 가 포기할 때까지 멈춘다 — E2E 에서
+// 옮기던 옛 노드를 죽이자 조각 하나에 30초가 걸렸다. 클러스터 전송은 연결 시간만 묶으므로(큰 본문) 진행이 멈춘 것을 따로 본다.
+const defaultStallTimeout = 10 * time.Second
+
+// guardStall 은 parent 에서 나온 ctx 와, 본문을 감싸 읽을 때마다 기한을 미루는 함수를 준다. 기한(stallTimeout)이 지나면
+// ctx 가 취소되어 그 ctx 로 연 요청·본문 읽기가 끊긴다. 다 쓰면 stop 을 부른다.
+func (s *Syncer) guardStall(parent context.Context) (ctx context.Context, wrap func(io.ReadCloser) io.ReadCloser, stop func()) {
+	ctx, cancel := context.WithCancel(parent)
+	timer := time.AfterFunc(s.stallTimeout, cancel)
+	wrap = func(rc io.ReadCloser) io.ReadCloser {
+		return &stallReader{ReadCloser: rc, timer: timer, d: s.stallTimeout}
+	}
+	return ctx, wrap, func() { timer.Stop(); cancel() }
+}
+
+type stallReader struct {
+	io.ReadCloser
+	timer *time.Timer
+	d     time.Duration
+}
+
+func (r *stallReader) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	if n > 0 {
+		r.timer.Reset(r.d)
+	}
+	return n, err
 }
 
 type syncJob struct {
@@ -68,7 +99,8 @@ const syncPage = 500
 
 func NewSyncer(st *store.Store, token string, log *slog.Logger) *Syncer {
 	return &Syncer{store: st, token: token, log: log, jobs: map[uint32]*syncJob{},
-		client: &http.Client{Transport: ecio.NewClusterTransport()}, moveRate: &throttle{}}
+		client: &http.Client{Transport: ecio.NewClusterTransport()}, moveRate: &throttle{},
+		stallTimeout: defaultStallTimeout}
 }
 
 // Apply 는 하트비트 응답을 반영한다. 지시가 같으면 이어 가고, 출처가 바뀌었거나 실패했으면 다시 시작한다.
@@ -130,12 +162,17 @@ func (s *Syncer) run(ctx context.Context, group uint32, j *syncJob) {
 	stats, err := s.pull(ctx, j.in)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	progress := []any{"group", group, "scheme", schemeName(j.in), "source", j.source, "move", j.in.Move,
+		"copied", stats.copied, "skipped", stats.skipped, "direct_shards", stats.direct, "rebuilt_shards", stats.rebuilt,
+		"stored_bytes", stats.stored, "fetched_bytes", stats.fetched, "took", time.Since(started).Round(time.Millisecond).String()}
 	if errors.Is(err, context.Canceled) {
+		// 지시가 바뀌었다(출처가 의심받아 다른 구성원으로 바뀌는 등). 받은 것은 남고 다음 작업이 건너뛴다 — 여기까지의 양을 남긴다
+		s.log.Info("재복제 중단 — 지시가 바뀌었다", progress...)
 		return
 	}
 	if err != nil {
 		j.failed = true
-		s.log.Error("재복제 실패 — 다음 하트비트에서 다시 시작한다", "group", group, "source", j.source, "err", err)
+		s.log.Error("재복제 실패 — 다음 하트비트에서 다시 시작한다", append(progress, "err", err)...)
 		return
 	}
 	j.done = true
@@ -250,10 +287,13 @@ func (s *Syncer) rebuildShard(ctx context.Context, in SyncInstruction, id store.
 	}
 	fetch := countingFetcher(ecio.RemoteFetcher(s.client, s.token, id.String(), in.Members, -1, nil), &st.fetched,
 		st.unreachable)
-	rc, err := ecio.Reconstruct(ctx, codec, fetch, st.unreachable, in.Shard, 0, shardSize)
+	gctx, guard, stop := s.guardStall(ctx)
+	defer stop()
+	rc, err := ecio.Reconstruct(gctx, codec, fetch, st.unreachable, in.Shard, 0, shardSize)
 	if err != nil {
 		return fmt.Errorf("blob %s 조각 %d 재구성: %w", id, in.Shard, err)
 	}
+	rc = guard(rc)
 	defer rc.Close()
 	if _, err := s.store.PutWithID(in.Group, id, s.limited(ctx, in, rc), shardSize, nil,
 		&store.Shard{Index: in.Shard, LogicalSize: *b.LogicalSize, DataShards: codec.DataShards(),
@@ -295,21 +335,26 @@ func (s *Syncer) moveShard(ctx context.Context, in SyncInstruction, id store.Blo
 		}
 		fetch := countingFetcher(ecio.RemoteFetcher(s.client, s.token, id.String(), in.Members, -1, nil), &st.fetched,
 			st.unreachable)
-		rc, err := fetch(ctx, in.Shard, 0, shardSize)
+		gctx, guard, stop := s.guardStall(ctx)
+		rc, err := fetch(gctx, in.Shard, 0, shardSize) // 닿지 못하면 countingFetcher 가 그 자리를 닿지 않음으로 적는다
 		if err == nil {
+			rc = guard(rc)
 			_, err = s.store.PutWithID(in.Group, id, s.limited(ctx, in, rc), shardSize, crc,
 				&store.Shard{Index: in.Shard, LogicalSize: *b.LogicalSize, DataShards: codec.DataShards(),
 					ParityShards: codec.ParityShards()})
 			rc.Close()
-			if err == nil {
-				st.stored += shardSize
-				st.direct++
-				return nil
+			if err != nil {
+				st.unreachable[in.Shard] = true // 도중에 끊겼거나 멈췄거나 내용이 다르다 — 옛 구성원을 더 믿지 않는다
 			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			st.unreachable[in.Shard] = true // 도중에 끊겼거나 내용이 다르다 — 옛 구성원을 더 믿지 않는다
+		}
+		stop()
+		if err == nil {
+			st.stored += shardSize
+			st.direct++
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		s.log.Warn("옛 구성원에서 조각을 복사하지 못해 재구성으로 넘어간다", "group", in.Group, "blob", id.String(),
 			"shard", in.Shard, "old_member", in.Members[in.Shard], "err", err)
@@ -421,7 +466,9 @@ func (s *Syncer) list(ctx context.Context, source string, group uint32, after st
 
 func (s *Syncer) copy(ctx context.Context, source string, group uint32, id store.BlobID, b listedBlob, move bool,
 	st *syncStats) error {
-	res, err := s.do(ctx, http.MethodGet, source+"/blobs/"+id.String())
+	gctx, guard, stop := s.guardStall(ctx)
+	defer stop()
+	res, err := s.do(gctx, http.MethodGet, source+"/blobs/"+id.String())
 	if errors.Is(err, errGone) {
 		return nil // 목록을 뽑은 뒤 지워졌다 — 채울 필요가 없다
 	}
@@ -430,9 +477,9 @@ func (s *Syncer) copy(ctx context.Context, source string, group uint32, id store
 	}
 	defer res.Body.Close()
 	crc := b.CRC32C
-	body := io.Reader(res.Body)
+	body := io.Reader(guard(res.Body))
 	if move {
-		body = &throttledReader{ctx: ctx, r: res.Body, t: s.moveRate}
+		body = &throttledReader{ctx: ctx, r: body, t: s.moveRate}
 	}
 	if _, err := s.store.PutWithID(group, id, body, b.Size, &crc, nil); err != nil {
 		return fmt.Errorf("blob %s 저장: %w", id, err)
