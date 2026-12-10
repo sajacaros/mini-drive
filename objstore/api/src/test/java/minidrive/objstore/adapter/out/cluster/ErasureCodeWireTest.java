@@ -92,15 +92,36 @@ class ErasureCodeWireTest {
                         .header(DataNodeClient.UNREACHABLE_HEADER, "http://dn2, http://dn9"));
         DataNodeClient nodes = new DataNodeClient(builder.build());
 
-        BlobId written = nodes.putPrimary(new PlacementClient.Assignment(6, "ec", 8, 4, "http://dn0", List.of(), urls(12)),
+        var put = nodes.putPrimary(new PlacementClient.Assignment(6, "ec", 8, 4, "http://dn0", List.of(), urls(12)),
                 new ByteArrayInputStream("abc".getBytes()), 3);
+        BlobId written = put.id();
         assertThat(written).isEqualTo(new BlobId(6, id));
+        assertThat(put.crc32c()).as("데이터 노드가 받은 바이트의 CRC32C").hasValue(1);
         DataNodeClient.Opened opened = nodes.open("http://dn3", Segment.wholeBlob(written, 3),
                 Optional.of(new ClusterMap.ShardRoute("8+4", urls(12), List.of(2, 9))));
         assertThat(opened.unreachable()).as("코디네이터가 닿지 못한 조각 노드(3-7)").containsExactly("http://dn2", "http://dn9");
         try (InputStream in = opened.body()) {
             assertThat(new String(in.readAllBytes())).isEqualTo("abc");
         }
+        server.verify();
+    }
+
+    @Test
+    void 데이터_노드의_손상_답을_손상으로_읽는다() {
+        RestClient.Builder builder = RestClient.builder();
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+        UUID id = UUID.randomUUID();
+        server.expect(requestTo("http://dn1/blobs/" + id)).andRespond(withStatus(HttpStatus.INTERNAL_SERVER_ERROR)
+                .header(DataNodeClient.CORRUPT_HEADER, "1").contentType(MediaType.APPLICATION_JSON)
+                .body("{\"error\":\"손상된 blob 이다\",\"code\":\"corrupt\"}"));
+        server.expect(requestTo("http://dn2/blobs/" + id)).andRespond(withStatus(HttpStatus.INTERNAL_SERVER_ERROR));
+        DataNodeClient nodes = new DataNodeClient(builder.build());
+        Segment segment = Segment.wholeBlob(new BlobId(1, id), 3);
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> nodes.open("http://dn1", segment, Optional.empty()))
+                .isInstanceOfSatisfying(NodeUnavailableException.class, e -> assertThat(e.corrupt()).isTrue());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> nodes.open("http://dn2", segment, Optional.empty()))
+                .isInstanceOfSatisfying(NodeUnavailableException.class, e -> assertThat(e.corrupt()).isFalse());
         server.verify();
     }
 }

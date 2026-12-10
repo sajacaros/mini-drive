@@ -49,7 +49,7 @@ class ClusterBlobStore implements BlobStore {
     }
 
     @Override
-    public BlobId put(InputStream content, long length) {
+    public PutResult put(InputStream content, long length) {
         PlacementClient.Assignment target;
         try {
             target = placement.assign(length);
@@ -94,6 +94,13 @@ class ClusterBlobStore implements BlobStore {
                 last = e;
                 if (e.status() == 0) {
                     unreachable.add(member.url()); // 닿지 못했다. 503 등은 노드가 살아서 답한 것
+                }
+                if (e.corrupt()) {
+                    // 교재 그림 19: 체크섬이 다르면 다른 장애 도메인에서 다시 읽는다. 그 노드는 손상을 표시하고 스스로 고친다
+                    // (데이터 노드 Healer). 노드는 살아 있으므로 의심으로 알리지 않는다. 소거 코드면 그 노드가 코디네이터로서
+                    // 자기 조각이 손상 표시된 경우다 — 다른 구성원이 코디네이터가 되면 그 조각 없이 복원한다
+                    log.warn("구성원 {} 의 사본이 손상됐다 — 다음 구성원에서 읽는다: {}", member.nodeId(), e.getMessage());
+                    continue;
                 }
                 if (group.erasure() && e.status() == 503) {
                     // 닿는 코디네이터가 조각을 모을 수 없다고 답했다 — 다른 구성원도 같은 조각들을 보므로 더 물어봐야 소용없다

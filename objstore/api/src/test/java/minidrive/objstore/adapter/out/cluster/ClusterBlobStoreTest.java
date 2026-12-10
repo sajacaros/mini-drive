@@ -18,6 +18,7 @@ import java.util.Set;
 import java.util.UUID;
 import minidrive.objstore.adapter.out.cluster.ClusterMap.GroupView;
 import minidrive.objstore.adapter.out.cluster.ClusterMap.MemberView;
+import minidrive.objstore.application.port.out.BlobStore;
 import minidrive.objstore.application.port.out.BlobStore.StoredBlob;
 import minidrive.objstore.domain.error.ErrorType;
 import minidrive.objstore.domain.error.ObjstoreException;
@@ -74,6 +75,8 @@ class ClusterBlobStoreTest {
     private List<String> coordinatorUnreachable = List.of();
 
     private final Set<String> downNodes = new HashSet<>();
+    /** 사본(조각)이 손상됐다고 답하는 노드(X-Objstore-Corrupt). */
+    private final Set<String> corruptNodes = new HashSet<>();
     private final List<String> readFrom = new ArrayList<>();
     private final List<String> deletedOn = new ArrayList<>();
     /** "노드|그룹" → 그 노드가 가진 그 그룹의 blob. c 는 두 그룹 모두의 구성원이다. */
@@ -95,6 +98,9 @@ class ClusterBlobStoreTest {
             shardHeaders.add(shards);
             if (downNodes.contains(node)) {
                 throw new NodeUnavailableException(node + " 다운", null);
+            }
+            if (corruptNodes.contains(node)) {
+                throw NodeUnavailableException.corrupt(node + " 사본 손상", 500);
             }
             return new Opened(new ByteArrayInputStream(node.getBytes()), coordinatorUnreachable);
         }
@@ -119,11 +125,11 @@ class ClusterBlobStoreTest {
         }
 
         @Override
-        BlobId putPrimary(PlacementClient.Assignment target, InputStream content, long length) {
+        BlobStore.PutResult putPrimary(PlacementClient.Assignment target, InputStream content, long length) {
             if (replicaFails) {
                 throw new NodeUnavailableException("복제 실패", null, List.of("http://e"));
             }
-            return new BlobId(target.group(), UUID.randomUUID());
+            return new BlobStore.PutResult(new BlobId(target.group(), UUID.randomUUID()), java.util.OptionalLong.empty());
         }
     };
 
@@ -161,7 +167,7 @@ class ClusterBlobStoreTest {
 
     @Test
     void 쓰기는_크기를_알려_배정받은_그룹의_주소를_돌려준다() {
-        assertThat(store.put(new ByteArrayInputStream(new byte[3]), 3).group()).isEqualTo(2);
+        assertThat(store.put(new ByteArrayInputStream(new byte[3]), 3).id().group()).isEqualTo(2);
         assertThat(assignedSizes).containsExactly(3L);
     }
 
@@ -340,6 +346,36 @@ class ClusterBlobStoreTest {
         try (InputStream in = deadStore.open(segmentIn(1))) {
             assertThat(new String(in.readAllBytes())).isEqualTo("http://a");
         }
+    }
+
+    @Test
+    void 사본이_손상됐다고_답하면_다음_구성원에서_읽고_의심으로_알리지_않는다() throws IOException {
+        corruptNodes.add("http://c");
+        try (InputStream in = store.open(segmentIn(2))) {
+            assertThat(new String(in.readAllBytes())).isEqualTo("http://d");
+        }
+        assertThat(readFrom).containsExactly("http://c", "http://d");
+        assertThat(suspected).as("손상은 노드가 살아서 답한 것").isEmpty();
+    }
+
+    @Test
+    void 소거_코드_코디네이터의_조각이_손상됐으면_다른_구성원을_코디네이터로_삼는다() throws IOException {
+        ClusterMap ecMap = new ClusterMap(List.of(new GroupView(7, "ec", 4, 2, true, List.of(
+                member("p", "in_sync", true), member("q", "in_sync", true), member("r", "in_sync", true),
+                member("s", "in_sync", true), member("t", "in_sync", true), member("u", "in_sync", true)))));
+        PlacementClient ecPlacement = new PlacementClient(null) {
+            @Override
+            ClusterMap fetchMap() {
+                return ecMap;
+            }
+        };
+        ClusterBlobStore ecStore = new ClusterBlobStore(ecPlacement,
+                new ClusterMapCache(ecPlacement, Duration.ofSeconds(5), Clock.systemUTC()), nodes);
+        corruptNodes.add("http://p");
+        try (InputStream in = ecStore.open(segmentIn(7))) {
+            assertThat(new String(in.readAllBytes())).isEqualTo("http://q");
+        }
+        assertThat(readFrom).as("503 과 달리 손상은 확정 답이 아니다").containsExactly("http://p", "http://q");
     }
 
     @Test

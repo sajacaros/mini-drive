@@ -229,6 +229,7 @@ func (s *Store) openVolumeLocked() (*writeVolume, error) {
 }
 
 // sealLocked 는 쉬는 쓰기 볼륨을 봉인(읽기 전용)하고 쓰기 볼륨 목록에서 뺀다. pool.mu 를 쥔 채로 부른다.
+// 압축이 살아 있는 needle 을 옮겨 담은 쓰기 볼륨도 여기서 봉인되므로 새 볼륨의 파일 체크섬도 같은 길로 생긴다.
 func (s *Store) sealLocked(v *writeVolume) error {
 	if v.busy {
 		return fmt.Errorf("볼륨 %d 은 쓰는 중이라 봉인할 수 없다", v.id)
@@ -240,6 +241,8 @@ func (s *Store) sealLocked(v *writeVolume) error {
 		return err
 	}
 	v.f.Close()
+	// 읽기 전용이 된 파일의 전체 체크섬을 뒤에서 계산해 적는다(교재 그림 20). 1 GiB 를 읽으므로 잠금 안에서 하지 않는다
+	s.background(func() { s.baselineVolume(v.id) })
 	p := &s.pool
 	for i, w := range p.vols {
 		if w == v {

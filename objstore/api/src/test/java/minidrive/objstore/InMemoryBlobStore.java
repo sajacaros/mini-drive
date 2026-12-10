@@ -10,6 +10,8 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
+import java.util.zip.CRC32C;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -32,7 +34,7 @@ public class InMemoryBlobStore implements BlobStore {
     }
 
     @Override
-    public BlobId put(InputStream content, long length) {
+    public PutResult put(InputStream content, long length) {
         try {
             byte[] data = content.readNBytes((int) length);
             if (data.length != length) {
@@ -41,7 +43,9 @@ public class InMemoryBlobStore implements BlobStore {
             BlobId id = new BlobId(BlobId.LEGACY_GROUP, UUID.randomUUID());
             blobs.put(id, data);
             createdAt.put(id, clock.instant());
-            return id;
+            CRC32C crc = new CRC32C();
+            crc.update(data);
+            return new PutResult(id, OptionalLong.of(crc.getValue()));
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }

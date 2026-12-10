@@ -88,7 +88,7 @@ func flakyNode(t *testing.T, st *store.Store, okRaw int32) *httptest.Server {
 		if r.Header.Get(ecio.RawHeader) != "" {
 			switch n := raws.Add(1); {
 			case n == okRaw+1:
-				h.ServeHTTP(&cutWriter{ResponseWriter: w, left: 1000}, r)
+				h.ServeHTTP(&cutWriter{ResponseWriter: w, left: 100}, r)
 				return
 			case n > okRaw+1:
 				http.Error(w, "down", http.StatusServiceUnavailable)
@@ -101,7 +101,8 @@ func flakyNode(t *testing.T, st *store.Store, okRaw int32) *httptest.Server {
 	return srv
 }
 
-// cutWriter 는 left 바이트를 쓴 뒤 연결을 끊는다(본문 도중의 장애).
+// cutWriter 는 left 바이트를 쓴 뒤 연결을 끊는다(본문 도중의 장애). left 는 가장 작은 조각(777 바이트 blob 의 4+2 조각
+// 195 바이트)보다 작아야 한다 — 크면 그 blob 이 두 번째로 오면(id 순이라 무작위) 끊기지 않고 다 가서 테스트가 흔들렸다.
 type cutWriter struct {
 	http.ResponseWriter
 	left int

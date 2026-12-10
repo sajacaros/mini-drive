@@ -260,7 +260,7 @@ func (s *Syncer) pull(ctx context.Context, in SyncInstruction) (syncStats, error
 			case in.erasure() && in.Move:
 				err = s.moveShard(ctx, in, id, b, &st)
 			case in.erasure():
-				err = s.rebuildShard(ctx, in, id, b, &st)
+				err = s.rebuildShard(ctx, in, id, b, nil, &st)
 			default:
 				err = s.copy(ctx, in.Source, in.Group, id, b, in.Move, &st)
 			}
@@ -280,7 +280,9 @@ func (s *Syncer) sameCopy(id store.BlobID, b listedBlob) bool {
 
 // rebuildShard 는 다른 조각 k 개의 같은 구간을 읽어 자기 조각을 계산해 저장한다(spec 7.1·6.2절).
 // 조각 하나(S 바이트)를 위해 kS 를 읽는다 — 복제의 재복제(S 를 읽음)보다 4+2 는 네 배, 8+4 는 여덟 배 무겁다.
-func (s *Syncer) rebuildShard(ctx context.Context, in SyncInstruction, id store.BlobID, b listedBlob, st *syncStats) error {
+// expect 가 있으면 만든 조각의 CRC 를 그 값과 대조한다(손상 수리: 이 노드가 처음 저장할 때의 조각 CRC).
+func (s *Syncer) rebuildShard(ctx context.Context, in SyncInstruction, id store.BlobID, b listedBlob, expect *uint32,
+	st *syncStats) error {
 	if b.LogicalSize == nil {
 		return fmt.Errorf("blob %s: 출처 목록에 원래 크기가 없다(소거 코드 조각이 아니다)", id)
 	}
@@ -306,7 +308,7 @@ func (s *Syncer) rebuildShard(ctx context.Context, in SyncInstruction, id store.
 	}
 	rc = guard(rc)
 	defer rc.Close()
-	if _, err := s.store.PutWithID(in.Group, id, s.limited(ctx, in, rc), shardSize, nil,
+	if _, err := s.store.PutWithID(in.Group, id, s.limited(ctx, in, rc), shardSize, expect,
 		&store.Shard{Index: in.Shard, LogicalSize: *b.LogicalSize, DataShards: codec.DataShards(),
 			ParityShards: codec.ParityShards()}); err != nil {
 		return fmt.Errorf("blob %s 조각 저장: %w", id, err)
@@ -370,7 +372,7 @@ func (s *Syncer) moveShard(ctx context.Context, in SyncInstruction, id store.Blo
 		s.log.Warn("옛 구성원에서 조각을 복사하지 못해 재구성으로 넘어간다", "group", in.Group, "blob", id.String(),
 			"shard", in.Shard, "old_member", in.Members[in.Shard], "err", err)
 	}
-	return s.rebuildShard(ctx, in, id, b, st)
+	return s.rebuildShard(ctx, in, id, b, nil, st)
 }
 
 // limited 는 옮기는 복사(Move)면 속도 상한을 건 reader 를 준다.
