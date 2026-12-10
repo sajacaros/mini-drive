@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,12 +31,16 @@ var ErrNoWritableGroup = errors.New("쓸 수 있는 복제 그룹이 없다")
 type Config struct {
 	Replicas      int // 복제 그룹 크기(복제 수). 기본 3
 	DesiredGroups int // 유지할 복제 그룹 수. 기본 3
-	// ECGroups 는 유지할 소거 코드(4+2, 6노드) 그룹 수다. 기본 0(끔). spec 10.9절
-	ECGroups int
+	// ECProfiles 는 유지할 소거 코드 그룹을 부호별로 적는다(예: 4+2 하나, 8+4 하나). 비면 소거 코드를 쓰지 않는다.
+	// 그룹 크기는 k+m 이다. spec 10.9·10.11절
+	ECProfiles []ECProfile
 	// ECMinSize 이상인 blob 은 쓸 수 있는 소거 코드 그룹이 있으면 그리로 보낸다. 작은 blob 은 복제가 낫다
-	// (조각 6개의 헤더·요청 비용, 작은 Range 읽기도 조각 주인을 거쳐야 한다). 기본 1 MiB
-	ECMinSize   int64
-	NodeTimeout time.Duration // 하트비트가 이만큼 없으면 다운. 기본 15s(교재의 예)
+	// (조각 k+m 개의 헤더·요청 비용, 작은 Range 읽기도 조각 주인을 거쳐야 한다). 기본 1 MiB
+	ECMinSize int64
+	// ECWideMinSize 이상인 blob 은 가장 넓은 부호(예: 8+4)를, 그보다 작은 소거 코드 blob 은 가장 좁은 부호(4+2)를
+	// 먼저 고른다 — 넓은 부호는 조각이 작아지므로 큰 blob 에만 쓴다. 기본 4 MiB
+	ECWideMinSize int64
+	NodeTimeout   time.Duration // 하트비트가 이만큼 없으면 다운. 기본 15s(교재의 예)
 	// StartupGrace 동안은 새 그룹을 만들지 않는다 — 기존 노드가 자기 그룹을 먼저 알릴 시간을 준다.
 	StartupGrace time.Duration
 	// ReplaceAfter 넘게 다운인 구성원은 다른 노드로 대체하고 재복제한다. 기본 5m — 배포·재기동처럼 잠깐
@@ -55,6 +60,12 @@ func (c *Config) fill() {
 	if c.ECMinSize <= 0 {
 		c.ECMinSize = 1 << 20
 	}
+	if c.ECWideMinSize <= 0 {
+		c.ECWideMinSize = 4 << 20
+	}
+	// 좁은 부호부터(조각 수, 그다음 데이터 조각 수 순). 배정 선호 순서가 이 순서를 따른다
+	c.ECProfiles = append([]ECProfile{}, c.ECProfiles...)
+	sort.SliceStable(c.ECProfiles, func(i, j int) bool { return c.ECProfiles[i].Code.less(c.ECProfiles[j].Code) })
 	if c.NodeTimeout <= 0 {
 		c.NodeTimeout = 15 * time.Second
 	}
@@ -92,15 +103,78 @@ type Member struct {
 // 그룹의 보호 방식.
 const (
 	SchemeReplica = "replica" // 3중 복제
-	SchemeEC      = "ec"      // 리드-솔로몬 4+2
+	SchemeEC      = "ec"      // 리드-솔로몬 k+m(그룹마다 Code)
 )
 
-// ecShards 는 소거 코드 그룹의 구성원 수(데이터 4 + 패리티 2)다.
-const ecShards = 6
+// Code 는 소거 코드 부호다: 데이터 조각 K 개 + 패리티 조각 M 개. 그룹 크기는 K+M 이고 아무 M 조각을 잃어도 복원된다.
+type Code struct {
+	K, M int
+}
+
+// DefaultCode 는 부호를 적지 않은 소거 코드 그룹(3-3 에 만든 그룹)의 부호다.
+var DefaultCode = Code{K: 4, M: 2}
+
+func (c Code) String() string { return fmt.Sprintf("%d+%d", c.K, c.M) }
+
+func (c Code) less(o Code) bool {
+	if c.K+c.M != o.K+o.M {
+		return c.K+c.M < o.K+o.M
+	}
+	return c.K < o.K
+}
+
+// ECProfile 은 유지할 소거 코드 그룹 수를 부호별로 적은 것이다.
+type ECProfile struct {
+	Code   Code
+	Groups int
+}
+
+// ParseECProfiles 는 "4+2:1,8+4:1" 꼴(부호:그룹 수, 쉼표 구분)을 읽는다. 빈 문자열이면 소거 코드를 쓰지 않는다.
+func ParseECProfiles(raw string) ([]ECProfile, error) {
+	var out []ECProfile
+	seen := map[Code]bool{}
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		codePart, countPart, ok := strings.Cut(part, ":")
+		if !ok {
+			countPart = "1"
+		}
+		code, err := ParseCode(codePart)
+		if err != nil {
+			return nil, err
+		}
+		groups, err := strconv.Atoi(strings.TrimSpace(countPart))
+		if err != nil || groups < 0 {
+			return nil, fmt.Errorf("%q: 그룹 수가 올바르지 않다", part)
+		}
+		if seen[code] {
+			return nil, fmt.Errorf("부호 %s 가 두 번 나왔다", code)
+		}
+		seen[code] = true
+		out = append(out, ECProfile{Code: code, Groups: groups})
+	}
+	return out, nil
+}
+
+// ParseCode 는 "8+4" 를 읽는다. 조각 수는 GF(2⁸) 부호의 한계(256)보다 훨씬 작게 묶는다 — 그룹 하나가 노드 k+m 개다.
+func ParseCode(raw string) (Code, error) {
+	ks, ms, ok := strings.Cut(strings.TrimSpace(raw), "+")
+	k, err1 := strconv.Atoi(strings.TrimSpace(ks))
+	m, err2 := strconv.Atoi(strings.TrimSpace(ms))
+	if !ok || err1 != nil || err2 != nil || k < 1 || m < 1 || k+m > 32 {
+		return Code{}, fmt.Errorf("부호 %q 가 올바르지 않다(k+m, 1 ≤ k·m, k+m ≤ 32)", raw)
+	}
+	return Code{K: k, M: m}, nil
+}
 
 type Group struct {
-	ID      uint32
-	Scheme  string
+	ID     uint32
+	Scheme string
+	// Code 는 소거 코드 그룹의 부호다. 복제 그룹이면 0 값이다.
+	Code    Code
 	Members []Member
 }
 
@@ -139,9 +213,16 @@ CREATE TABLE IF NOT EXISTS former_members (group_id INTEGER NOT NULL, node_id TE
 		return nil, err
 	}
 	// 3-3 전에 만든 placement.db 에는 scheme 열이 없다 — 있던 그룹은 모두 복제 그룹이다.
-	if err := addColumnIfMissing(db, "groups", "scheme", `TEXT NOT NULL DEFAULT 'replica'`); err != nil {
-		db.Close()
-		return nil, err
+	// 3-4 전에 만든 placement.db 에는 부호 열이 없다 — 있던 소거 코드 그룹은 모두 4+2 다(복제 그룹은 읽을 때 무시).
+	for _, col := range [][2]string{
+		{"scheme", `TEXT NOT NULL DEFAULT 'replica'`},
+		{"data_shards", `INTEGER NOT NULL DEFAULT 4`},
+		{"parity_shards", `INTEGER NOT NULL DEFAULT 2`},
+	} {
+		if err := addColumnIfMissing(db, "groups", col[0], col[1]); err != nil {
+			db.Close()
+			return nil, err
+		}
 	}
 	s := &Service{cfg: cfg, db: db, started: cfg.Now(), nodes: map[string]*Node{}, groups: map[uint32]*Group{},
 		formerMembers: map[uint32]map[string]bool{}}
@@ -189,8 +270,8 @@ func (s *Service) load() error {
 		s.formerMembers[g][node] = true
 	}
 	rows.Close()
-	rows, err = s.db.Query(`SELECT g.id, g.scheme, m.node_id, m.state FROM groups g JOIN members m ON m.group_id = g.id
-		ORDER BY g.id, m.position`)
+	rows, err = s.db.Query(`SELECT g.id, g.scheme, g.data_shards, g.parity_shards, m.node_id, m.state
+		FROM groups g JOIN members m ON m.group_id = g.id ORDER BY g.id, m.position`)
 	if err != nil {
 		return err
 	}
@@ -198,13 +279,17 @@ func (s *Service) load() error {
 	for rows.Next() {
 		var id uint32
 		var scheme string
+		var code Code
 		var m Member
-		if err := rows.Scan(&id, &scheme, &m.NodeID, &m.State); err != nil {
+		if err := rows.Scan(&id, &scheme, &code.K, &code.M, &m.NodeID, &m.State); err != nil {
 			return err
 		}
 		g := s.groups[id]
 		if g == nil {
 			g = &Group{ID: id, Scheme: scheme}
+			if scheme == SchemeEC {
+				g.Code = code
+			}
 			s.groups[id] = g
 		}
 		g.Members = append(g.Members, m)
@@ -275,41 +360,61 @@ func (s *Service) reconcileLocked() error {
 	if err := s.fillUnderReplicated(); err != nil {
 		return err
 	}
-	if err := s.createMissingGroups(SchemeReplica, s.cfg.DesiredGroups); err != nil {
+	if err := s.createMissingGroups(groupKind{Scheme: SchemeReplica}, s.cfg.DesiredGroups); err != nil {
 		return err
 	}
-	return s.createMissingGroups(SchemeEC, s.cfg.ECGroups)
-}
-
-// createMissingGroups 는 scheme 그룹이 want 개가 될 때까지 만든다. 노드가 모자라면 멈췄다가 다음에 다시 한다.
-func (s *Service) createMissingGroups(scheme string, want int) error {
-	for s.countGroups(scheme) < want {
-		size := s.groupSize(&Group{Scheme: scheme})
-		members := s.pickNodes(nil, size)
-		if len(members) < size {
-			return nil
-		}
-		if err := s.createGroup(s.nextGroupID(), scheme, s.primaryFirst(members), nil); err != nil {
+	for _, p := range s.cfg.ECProfiles {
+		if err := s.createMissingGroups(groupKind{Scheme: SchemeEC, Code: p.Code}, p.Groups); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *Service) countGroups(scheme string) int {
+// groupKind 는 그룹의 종류다: 복제, 또는 부호 하나의 소거 코드. 유지할 그룹 수와 배정 선호를 이 단위로 센다.
+type groupKind struct {
+	Scheme string
+	Code   Code
+}
+
+func (k groupKind) String() string {
+	if k.Scheme == SchemeEC {
+		return "ec " + k.Code.String()
+	}
+	return k.Scheme
+}
+
+func kindOf(g *Group) groupKind { return groupKind{Scheme: g.Scheme, Code: g.Code} }
+
+// createMissingGroups 는 kind 그룹이 want 개가 될 때까지 만든다. 노드가 모자라면 멈췄다가 다음에 다시 한다.
+func (s *Service) createMissingGroups(kind groupKind, want int) error {
+	for s.countGroups(kind) < want {
+		size := s.groupSize(&Group{Scheme: kind.Scheme, Code: kind.Code})
+		members := s.pickNodes(nil, size)
+		if len(members) < size {
+			return nil
+		}
+		if err := s.createGroup(s.nextGroupID(), kind, s.primaryFirst(members), nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Service) countGroups(kind groupKind) int {
 	n := 0
 	for _, g := range s.groups {
-		if g.Scheme == scheme {
+		if kindOf(g) == kind {
 			n++
 		}
 	}
 	return n
 }
 
-// groupSize 는 그룹이 갖춰야 할 구성원 수다. 소거 코드 그룹은 구성원 순서가 곧 조각 번호다.
+// groupSize 는 그룹이 갖춰야 할 구성원 수다. 소거 코드 그룹은 k+m 이고 구성원 순서가 곧 조각 번호다.
 func (s *Service) groupSize(g *Group) int {
 	if g.Scheme == SchemeEC {
-		return ecShards
+		return g.Code.K + g.Code.M
 	}
 	return s.cfg.Replicas
 }
@@ -324,7 +429,7 @@ func (s *Service) adoptReportedGroups() error {
 			}
 			owner := []*Node{n}
 			others := s.pickNodes(owner, s.cfg.Replicas-1)
-			if err := s.createGroup(g, SchemeReplica, append(owner, others...), map[string]string{n.ID: InSync}); err != nil {
+			if err := s.createGroup(g, groupKind{Scheme: SchemeReplica}, append(owner, others...), map[string]string{n.ID: InSync}); err != nil {
 				return err
 			}
 			s.cfg.Log.Info("기존 데이터의 그룹을 받아들였다", "group", g, "owner", n.ID, "blobs", count)
@@ -335,8 +440,8 @@ func (s *Service) adoptReportedGroups() error {
 
 // createGroup 은 그룹을 만든다. states 에 없는 구성원은 새 그룹이면 InSync(비어 있으니 이미 다 가졌다),
 // 받아들인 그룹이면 Syncing(데이터를 채워야 한다)이다.
-func (s *Service) createGroup(id uint32, scheme string, nodes []*Node, states map[string]string) error {
-	g := &Group{ID: id, Scheme: scheme}
+func (s *Service) createGroup(id uint32, kind groupKind, nodes []*Node, states map[string]string) error {
+	g := &Group{ID: id, Scheme: kind.Scheme, Code: kind.Code}
 	for _, n := range nodes {
 		state := InSync
 		if states != nil {
@@ -351,7 +456,8 @@ func (s *Service) createGroup(id uint32, scheme string, nodes []*Node, states ma
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`INSERT INTO groups(id, created_at, scheme) VALUES (?, ?, ?)`, id, s.cfg.Now().UnixMilli(), scheme); err != nil {
+	if _, err := tx.Exec(`INSERT INTO groups(id, created_at, scheme, data_shards, parity_shards) VALUES (?, ?, ?, ?, ?)`,
+		id, s.cfg.Now().UnixMilli(), g.Scheme, g.Code.K, g.Code.M); err != nil {
 		tx.Rollback()
 		return err
 	}
@@ -365,7 +471,7 @@ func (s *Service) createGroup(id uint32, scheme string, nodes []*Node, states ma
 		return err
 	}
 	s.groups[id] = g
-	s.cfg.Log.Info("그룹 생성", "group", id, "scheme", scheme, "members", memberIDs(g))
+	s.cfg.Log.Info("그룹 생성", "group", id, "kind", kind.String(), "members", memberIDs(g))
 	return nil
 }
 
@@ -537,32 +643,31 @@ func (s *Service) Suspect(url string) bool {
 }
 
 // Assignment 는 쓰기 한 건의 대상이다. 주 노드가 받아 복제 그룹이면 Replicas 에 복제하고,
-// 소거 코드 그룹이면 Members(조각 순서, 0번이 주 노드)에 조각을 흩는다.
+// 소거 코드 그룹이면 Code 로 인코딩해 Members(조각 순서, 0번이 주 노드)에 조각을 흩는다.
 type Assignment struct {
 	Group    uint32
 	Scheme   string
+	Code     Code // 소거 코드 그룹일 때만
 	Primary  string
 	Replicas []string
 	Members  []string
 }
 
-// Assign 은 size 바이트 blob 을 쓸 그룹을 고른다. ECMinSize 이상이고 쓸 수 있는 소거 코드 그룹이 있으면 그 중에서,
-// 아니면 복제 그룹 중에서 돌아가며 고른다. 원하는 방식의 그룹이 없으면 다른 방식으로라도 쓴다.
+// Assign 은 size 바이트 blob 을 쓸 그룹을 고른다. 선호 순서(preferenceFor)대로 종류마다 쓸 수 있는 그룹이 있는지 보고,
+// 처음 찾은 종류의 그룹 중에서 돌아가며 고른다. 원하는 종류가 없으면 다음 종류로라도 쓴다(쓰기를 멈추지 않는다).
 func (s *Service) Assign(size int64) (Assignment, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	preferred, fallback := SchemeReplica, SchemeEC
-	if size >= s.cfg.ECMinSize {
-		preferred, fallback = SchemeEC, SchemeReplica
-	}
-	g := s.nextWritable(preferred)
-	if g == nil {
-		g = s.nextWritable(fallback)
+	var g *Group
+	for _, kind := range s.preferenceFor(size) {
+		if g = s.nextWritable(kind); g != nil {
+			break
+		}
 	}
 	if g == nil {
 		return Assignment{}, ErrNoWritableGroup
 	}
-	a := Assignment{Group: g.ID, Scheme: g.Scheme, Primary: s.nodes[g.Members[0].NodeID].URL}
+	a := Assignment{Group: g.ID, Scheme: g.Scheme, Code: g.Code, Primary: s.nodes[g.Members[0].NodeID].URL}
 	for i, m := range g.Members {
 		url := s.nodes[m.NodeID].URL
 		a.Members = append(a.Members, url)
@@ -573,10 +678,34 @@ func (s *Service) Assign(size int64) (Assignment, error) {
 	return a, nil
 }
 
-func (s *Service) nextWritable(scheme string) *Group {
+// preferenceFor 는 size 바이트 blob 을 쓸 그룹 종류의 선호 순서다(spec 10.11절):
+//
+//	size < ECMinSize                  복제 → 소거 코드(좁은 부호부터)
+//	ECMinSize ≤ size < ECWideMinSize  소거 코드(좁은 부호부터) → 복제
+//	ECWideMinSize ≤ size              소거 코드(넓은 부호부터) → 복제
+//
+// 기본 설정(4+2, 8+4)이면 1 MiB 미만은 복제, 4 MiB 미만은 4+2, 그 이상은 8+4 다.
+func (s *Service) preferenceFor(size int64) []groupKind {
+	replica := groupKind{Scheme: SchemeReplica}
+	var ec []groupKind
+	for _, p := range s.cfg.ECProfiles {
+		ec = append(ec, groupKind{Scheme: SchemeEC, Code: p.Code})
+	}
+	if size < s.cfg.ECMinSize {
+		return append([]groupKind{replica}, ec...)
+	}
+	if size >= s.cfg.ECWideMinSize {
+		for i, j := 0, len(ec)-1; i < j; i, j = i+1, j-1 {
+			ec[i], ec[j] = ec[j], ec[i]
+		}
+	}
+	return append(ec, replica)
+}
+
+func (s *Service) nextWritable(kind groupKind) *Group {
 	var candidates []*Group
 	for _, g := range s.sortedGroups() {
-		if g.Scheme == scheme && s.writable(g) {
+		if kindOf(g) == kind && s.writable(g) {
 			candidates = append(candidates, g)
 		}
 	}
@@ -595,10 +724,13 @@ type ClusterMap struct {
 }
 
 type GroupView struct {
-	ID       uint32       `json:"id"`
-	Scheme   string       `json:"scheme"`
-	Writable bool         `json:"writable"`
-	Members  []MemberView `json:"members"`
+	ID     uint32 `json:"id"`
+	Scheme string `json:"scheme"`
+	// 소거 코드 그룹의 부호(데이터·패리티 조각 수). 복제 그룹이면 빠진다
+	DataShards   int          `json:"data_shards,omitempty"`
+	ParityShards int          `json:"parity_shards,omitempty"`
+	Writable     bool         `json:"writable"`
+	Members      []MemberView `json:"members"`
 }
 
 type MemberView struct {
@@ -625,7 +757,7 @@ func (s *Service) Map() ClusterMap {
 	defer s.mu.Unlock()
 	var cm ClusterMap
 	for _, g := range s.sortedGroups() {
-		view := GroupView{ID: g.ID, Scheme: g.Scheme, Writable: s.writable(g)}
+		view := GroupView{ID: g.ID, Scheme: g.Scheme, DataShards: g.Code.K, ParityShards: g.Code.M, Writable: s.writable(g)}
 		for _, m := range g.Members {
 			n := s.nodes[m.NodeID]
 			view.Members = append(view.Members, MemberView{NodeID: m.NodeID, URL: urlOf(n), State: m.State,
@@ -696,7 +828,8 @@ func decodeGroupCounts(raw string) map[uint32]int {
 
 // String 은 로그용이다.
 func (a Assignment) String() string {
-	return fmt.Sprintf("group=%d scheme=%s primary=%s replicas=%v members=%v", a.Group, a.Scheme, a.Primary, a.Replicas, a.Members)
+	return fmt.Sprintf("group=%d scheme=%s code=%s primary=%s replicas=%v members=%v", a.Group, a.Scheme, a.Code, a.Primary,
+		a.Replicas, a.Members)
 }
 
 // addColumnIfMissing 은 오래된 placement.db 에 열을 더한다(작은 마이그레이션).

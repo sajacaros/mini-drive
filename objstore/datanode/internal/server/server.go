@@ -5,10 +5,11 @@
 //
 //	PUT    /blobs        주 노드로서 저장 → 201 {"blob_id","group","size","crc32c"}
 //	                     X-Objstore-Replicas 가 있으면 그 부 노드들에 같은 id 로 복제한 뒤 응답한다
-//	                     X-Objstore-Shards 가 있으면 4+2 소거 코드로 인코딩해 그 6노드에 조각을 흩는다(spec 10.9절)
+//	                     X-Objstore-Shards 가 있으면 X-Objstore-Code(k+m, 없으면 4+2)로 인코딩해 그 k+m 노드에
+//	                     조각을 흩는다(spec 10.9·10.11절)
 //	PUT    /blobs/{id}   부 노드로서 사본 저장(X-Blob-Crc32c 와 대조). 같은 사본이 있으면 그대로 201.
 //	                     ?shard=&logical_size= 가 있으면 소거 코드 조각으로 저장
-//	GET    /blobs/{id}   조각이면 X-Objstore-Shards 로 조각을 모아(필요하면 복원해) 원래 바이트를 준다.
+//	GET    /blobs/{id}   조각이면 X-Objstore-Shards·X-Objstore-Code 로 조각을 모아(필요하면 복원해) 원래 바이트를 준다.
 //	                     X-Objstore-Raw: 1 이면 이 노드의 조각 바이트 그대로
 //	GET    /blobs        그룹의 살아 있는 blob 목록(id 순, ?group=&after=&created_before=unix밀리초&limit=)
 //	GET    /blobs/{id}   200 또는 206(Range). 없으면 404
@@ -245,6 +246,9 @@ func (s *Server) get(w http.ResponseWriter, r *http.Request) {
 	h.Set("Content-Type", "application/octet-stream")
 	h.Set("Accept-Ranges", "bytes")
 	h.Set("X-Blob-Crc32c", strconv.FormatUint(uint64(b.CRC32C), 10))
+	if b.Shard != nil {
+		h.Set(ecio.ShardIndexHeader, strconv.Itoa(b.Shard.Index))
+	}
 
 	start, end, partial, err := parseRange(r.Header.Get("Range"), b.Size)
 	if err != nil {
@@ -303,7 +307,9 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 	if err != nil || limit <= 0 || limit > 1000 {
 		limit = 1000
 	}
-	createdBefore := time.Now()
+	// 기본은 "지금까지 만든 모두". 생성 시각은 밀리초라 지금과 같은 밀리초에 만든 blob 도 넣으려고 1ms 뒤로 둔다
+	// (안 그러면 방금 쓴 blob 이 빠진다 — TestListCompactStats 가 절반쯤 실패했다)
+	createdBefore := time.Now().Add(time.Millisecond)
 	if v := q.Get("created_before"); v != "" {
 		ms, err := strconv.ParseInt(v, 10, 64)
 		if err != nil {

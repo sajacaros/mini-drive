@@ -66,6 +66,27 @@ x-datanode-env: &datanode-env
   DATANODE_SCRUB_INTERVAL: ${DATANODE_SCRUB_INTERVAL:-24h}
   DATANODE_SCRUB_RATE_MB: ${DATANODE_SCRUB_RATE_MB:-50}
 
+# 데이터 노드의 공통 정의(spec/objstore-design.md 10절). 노드마다 id·zone·주소·볼륨만 다르다.
+# 병합(<<)은 얕아서 environment 는 노드마다 *datanode-env 를 다시 병합한다.
+x-datanode: &datanode
+  build: ../objstore/datanode
+  image: objstore-datanode:latest
+  expose:
+    - "8080"
+  healthcheck:
+    test: ["CMD", "/datanode", "healthcheck"]
+    interval: 10s
+    timeout: 5s
+    retries: 10
+    start_period: 5s
+  deploy:
+    resources:
+      limits:
+        cpus: "1.0"
+        memory: 512M
+  networks:
+    - minidrive
+
 services:
   # ── 게이트웨이 (기존 host nginx 가 여기로 프록시) ─────
   nginx:
@@ -218,10 +239,11 @@ services:
     networks:
       - minidrive
 
-  # ── 데이터 노드 6개(zone a~f)와 배치 서비스 (spec/objstore-design.md 10절) ──
-  # 6개인 건 소거 코드 4+2 그룹(조각 6개를 서로 다른 노드에)을 만들려는 것이다.
-  # 3중 복제 그룹을 서로 다른 zone 의 노드로 만든다. 노드가 4개라 그룹마다 한 노드가 빠지므로, 노드 하나가
-  # 죽어도 그 노드가 없는 그룹으로 계속 쓸 수 있다(3개면 모든 그룹이 그 노드를 포함해 쓰기가 멈춘다).
+  # ── 데이터 노드 14개(zone a~n)와 배치 서비스 (spec/objstore-design.md 10절) ──
+  # 그룹: 3중 복제 4개 + 소거 코드 4+2(노드 6개) 1개 + 8+4(노드 12개) 1개, 구성원은 모두 서로 다른 zone.
+  # 14개인 건 가장 넓은 8+4 그룹 밖에도 노드가 둘 남아, 구성원 하나를 잃으면 다른 zone 의 노드가 대체해
+  # 조각을 재구성할 수 있게 하려는 것이다(spec 10.11절). 복제 그룹은 노드마다 다른 묶음이라 노드 하나가 죽어도
+  # 그 노드가 없는 그룹으로 계속 쓴다.
   # 한 호스트의 한 디스크라 실제 장애 도메인 분리는 아니다 — 구조와 동작을 배우는 구성이다.
   objstore-placement:
     build: ../objstore/placement
@@ -234,9 +256,12 @@ services:
       PLACEMENT_GROUPS: ${PLACEMENT_GROUPS:-4}
       # 이만큼 다운인 구성원은 다른 노드로 대체하고 재복제한다(spec 10.4절). 재기동·배포로 잠깐 내려간 노드는 대체하지 않는다
       PLACEMENT_REPLACE_AFTER: ${PLACEMENT_REPLACE_AFTER:-5m}
-      # 소거 코드(4+2, 노드 6개) 그룹 수와, 그 그룹에 쓸 blob 의 최소 크기(spec 10.9절). 작은 blob 은 복제가 낫다
-      PLACEMENT_EC_GROUPS: ${PLACEMENT_EC_GROUPS:-1}
+      # 소거 코드 그룹 "부호:그룹 수"(spec 10.11절). 4+2 는 노드 6개, 8+4 는 노드 12개를 쓴다.
+      # (3-3 의 PLACEMENT_EC_GROUPS 는 이 값이 비어 있을 때만 4+2:N 으로 읽는다)
+      PLACEMENT_EC_PROFILES: ${PLACEMENT_EC_PROFILES:-4+2:1,8+4:1}
+      # EC_MIN_SIZE 미만은 복제, EC_WIDE_MIN_SIZE 이상은 8+4, 그 사이는 4+2. 원하는 부호가 안 되면 다른 부호, 그다음 복제
       PLACEMENT_EC_MIN_SIZE: ${PLACEMENT_EC_MIN_SIZE:-1048576}
+      PLACEMENT_EC_WIDE_MIN_SIZE: ${PLACEMENT_EC_WIDE_MIN_SIZE:-4194304}
     volumes:
       - objstore_placement:/data
     healthcheck:
@@ -255,160 +280,130 @@ services:
 
   objstore-datanode-1:
     # 1번 노드는 3차 전 단일 노드의 볼륨(objstore_data)을 그대로 쓴다 — 그 데이터가 그룹 1 이 된다(spec 10.4절)
-    build: ../objstore/datanode
-    image: objstore-datanode:latest
-    expose:
-      - "8080"
+    <<: *datanode
     environment:
       <<: *datanode-env
       DATANODE_ID: dn1
       DATANODE_ZONE: a
       DATANODE_PUBLIC_URL: http://objstore-datanode-1:8080
-    volumes:
-      - objstore_data:/data
-    healthcheck:
-      test: ["CMD", "/datanode", "healthcheck"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-      start_period: 5s
-    deploy:
-      resources:
-        limits:
-          cpus: "1.0"
-          memory: 512M
-    networks:
-      - minidrive
+    volumes: [objstore_data:/data]
 
   objstore-datanode-2:
-    build: ../objstore/datanode
-    image: objstore-datanode:latest
-    expose:
-      - "8080"
+    <<: *datanode
     environment:
       <<: *datanode-env
       DATANODE_ID: dn2
       DATANODE_ZONE: b
       DATANODE_PUBLIC_URL: http://objstore-datanode-2:8080
-    volumes:
-      - objstore_data_2:/data
-    healthcheck:
-      test: ["CMD", "/datanode", "healthcheck"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-      start_period: 5s
-    deploy:
-      resources:
-        limits:
-          cpus: "1.0"
-          memory: 512M
-    networks:
-      - minidrive
+    volumes: [objstore_data_2:/data]
 
   objstore-datanode-3:
-    build: ../objstore/datanode
-    image: objstore-datanode:latest
-    expose:
-      - "8080"
+    <<: *datanode
     environment:
       <<: *datanode-env
       DATANODE_ID: dn3
       DATANODE_ZONE: c
       DATANODE_PUBLIC_URL: http://objstore-datanode-3:8080
-    volumes:
-      - objstore_data_3:/data
-    healthcheck:
-      test: ["CMD", "/datanode", "healthcheck"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-      start_period: 5s
-    deploy:
-      resources:
-        limits:
-          cpus: "1.0"
-          memory: 512M
-    networks:
-      - minidrive
+    volumes: [objstore_data_3:/data]
 
   objstore-datanode-4:
-    build: ../objstore/datanode
-    image: objstore-datanode:latest
-    expose:
-      - "8080"
+    <<: *datanode
     environment:
       <<: *datanode-env
       DATANODE_ID: dn4
       DATANODE_ZONE: d
       DATANODE_PUBLIC_URL: http://objstore-datanode-4:8080
-    volumes:
-      - objstore_data_4:/data
-    healthcheck:
-      test: ["CMD", "/datanode", "healthcheck"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-      start_period: 5s
-    deploy:
-      resources:
-        limits:
-          cpus: "1.0"
-          memory: 512M
-    networks:
-      - minidrive
+    volumes: [objstore_data_4:/data]
 
   objstore-datanode-5:
-    build: ../objstore/datanode
-    image: objstore-datanode:latest
-    expose:
-      - "8080"
+    <<: *datanode
     environment:
       <<: *datanode-env
       DATANODE_ID: dn5
       DATANODE_ZONE: e
       DATANODE_PUBLIC_URL: http://objstore-datanode-5:8080
-    volumes:
-      - objstore_data_5:/data
-    healthcheck:
-      test: ["CMD", "/datanode", "healthcheck"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-      start_period: 5s
-    deploy:
-      resources:
-        limits:
-          cpus: "1.0"
-          memory: 512M
-    networks:
-      - minidrive
+    volumes: [objstore_data_5:/data]
 
   objstore-datanode-6:
-    build: ../objstore/datanode
-    image: objstore-datanode:latest
-    expose:
-      - "8080"
+    <<: *datanode
     environment:
       <<: *datanode-env
       DATANODE_ID: dn6
       DATANODE_ZONE: f
       DATANODE_PUBLIC_URL: http://objstore-datanode-6:8080
-    volumes:
-      - objstore_data_6:/data
-    healthcheck:
-      test: ["CMD", "/datanode", "healthcheck"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-      start_period: 5s
-    deploy:
-      resources:
-        limits:
-          cpus: "1.0"
-          memory: 512M
-    networks:
-      - minidrive
+    volumes: [objstore_data_6:/data]
+
+  objstore-datanode-7:
+    <<: *datanode
+    environment:
+      <<: *datanode-env
+      DATANODE_ID: dn7
+      DATANODE_ZONE: g
+      DATANODE_PUBLIC_URL: http://objstore-datanode-7:8080
+    volumes: [objstore_data_7:/data]
+
+  objstore-datanode-8:
+    <<: *datanode
+    environment:
+      <<: *datanode-env
+      DATANODE_ID: dn8
+      DATANODE_ZONE: h
+      DATANODE_PUBLIC_URL: http://objstore-datanode-8:8080
+    volumes: [objstore_data_8:/data]
+
+  objstore-datanode-9:
+    <<: *datanode
+    environment:
+      <<: *datanode-env
+      DATANODE_ID: dn9
+      DATANODE_ZONE: i
+      DATANODE_PUBLIC_URL: http://objstore-datanode-9:8080
+    volumes: [objstore_data_9:/data]
+
+  objstore-datanode-10:
+    <<: *datanode
+    environment:
+      <<: *datanode-env
+      DATANODE_ID: dn10
+      DATANODE_ZONE: j
+      DATANODE_PUBLIC_URL: http://objstore-datanode-10:8080
+    volumes: [objstore_data_10:/data]
+
+  objstore-datanode-11:
+    <<: *datanode
+    environment:
+      <<: *datanode-env
+      DATANODE_ID: dn11
+      DATANODE_ZONE: k
+      DATANODE_PUBLIC_URL: http://objstore-datanode-11:8080
+    volumes: [objstore_data_11:/data]
+
+  objstore-datanode-12:
+    <<: *datanode
+    environment:
+      <<: *datanode-env
+      DATANODE_ID: dn12
+      DATANODE_ZONE: l
+      DATANODE_PUBLIC_URL: http://objstore-datanode-12:8080
+    volumes: [objstore_data_12:/data]
+
+  objstore-datanode-13:
+    <<: *datanode
+    environment:
+      <<: *datanode-env
+      DATANODE_ID: dn13
+      DATANODE_ZONE: m
+      DATANODE_PUBLIC_URL: http://objstore-datanode-13:8080
+    volumes: [objstore_data_13:/data]
+
+  objstore-datanode-14:
+    <<: *datanode
+    environment:
+      <<: *datanode-env
+      DATANODE_ID: dn14
+      DATANODE_ZONE: n
+      DATANODE_PUBLIC_URL: http://objstore-datanode-14:8080
+    volumes: [objstore_data_14:/data]
 
   objectStorage:
     build: ../objstore/api
@@ -520,6 +515,14 @@ volumes:
   objstore_data_4:
   objstore_data_5:
   objstore_data_6:
+  objstore_data_7:
+  objstore_data_8:
+  objstore_data_9:
+  objstore_data_10:
+  objstore_data_11:
+  objstore_data_12:
+  objstore_data_13:
+  objstore_data_14:
   objstore_placement:
   pg_data:
   redis_data:

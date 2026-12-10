@@ -1,5 +1,6 @@
 package minidrive.objstore.adapter.out.cluster;
 
+import com.fasterxml.jackson.annotation.JsonProperty;
 import java.util.List;
 import java.util.Map;
 import org.springframework.http.HttpStatus;
@@ -15,11 +16,20 @@ class PlacementClient {
         this.client = client;
     }
 
-    /** 쓰기 대상. 복제 그룹이면 replicas 에 복제, 소거 코드 그룹이면 members(조각 순서)에 조각을 흩는다. */
-    record Assignment(int group, String scheme, String primary, List<String> replicas, List<String> members) {
+    /**
+     * 쓰기 대상. 복제 그룹이면 replicas 에 복제, 소거 코드 그룹이면 부호(dataShards+parityShards)로 인코딩해
+     * members(조각 순서)에 조각을 흩는다.
+     */
+    record Assignment(int group, String scheme, @JsonProperty("data_shards") Integer dataShards,
+            @JsonProperty("parity_shards") Integer parityShards, String primary, List<String> replicas, List<String> members) {
 
         boolean erasure() {
             return "ec".equals(scheme);
+        }
+
+        /** 소거 코드 부호 "k+m". */
+        String code() {
+            return ClusterMap.erasureCode(dataShards, parityShards);
         }
     }
 
@@ -41,7 +51,7 @@ class PlacementClient {
         }
     }
 
-    /** size 바이트 blob 을 쓸 그룹. 크기로 복제·소거 코드를 고른다. 쓸 수 있는 그룹이 없으면(503) NodeUnavailableException. */
+    /** size 바이트 blob 을 쓸 그룹. 크기로 복제·소거 코드(와 그 부호)를 고른다. 쓸 수 있는 그룹이 없으면(503) NodeUnavailableException. */
     Assignment assign(long size) {
         try {
             return client.post().uri("/assign?size={size}", size)

@@ -12,13 +12,16 @@ import (
 //     그 전에는 돌아온 노드의 사본도 마지막 보루일 수 있다.
 
 // SyncInstruction 은 Syncing 구성원이 할 일이다: group 의 blob 을 source(동기화된 구성원)에서 끌어와 채운다.
-// 소거 코드 그룹이면 복사가 아니라 재구성이다 — Members(조각 순서) 의 다른 조각으로 자기 조각(Shard)을 계산한다.
+// 소거 코드 그룹이면 복사가 아니라 재구성이다 — 그룹의 부호(DataShards+ParityShards)로, Members(조각 순서) 의
+// 다른 조각 k 개를 읽어 자기 조각(Shard)을 계산한다.
 type SyncInstruction struct {
-	Group   uint32   `json:"group"`
-	Source  string   `json:"source"`
-	Scheme  string   `json:"scheme,omitempty"`
-	Shard   int      `json:"shard,omitempty"`
-	Members []string `json:"members,omitempty"`
+	Group        uint32   `json:"group"`
+	Source       string   `json:"source"`
+	Scheme       string   `json:"scheme,omitempty"`
+	DataShards   int      `json:"data_shards,omitempty"`
+	ParityShards int      `json:"parity_shards,omitempty"`
+	Shard        int      `json:"shard,omitempty"`
+	Members      []string `json:"members,omitempty"`
 }
 
 // HeartbeatReply 는 하트비트에 대한 지시다.
@@ -104,6 +107,7 @@ func (s *Service) instructionsFor(n *Node) HeartbeatReply {
 			in := SyncInstruction{Group: g.ID, Source: source}
 			if g.Scheme == SchemeEC {
 				in.Scheme, in.Shard = SchemeEC, position
+				in.DataShards, in.ParityShards = g.Code.K, g.Code.M
 				for _, member := range g.Members {
 					in.Members = append(in.Members, urlOf(s.nodes[member.NodeID]))
 				}

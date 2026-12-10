@@ -12,7 +12,7 @@ import (
 // 되풀이될 수밖에 없다 — 한 번까지는 피할 수 없다).
 func TestReplicaGroupsUseDistinctNodeSets(t *testing.T) {
 	clock := &fakeClock{now: time.Unix(1_000_000, 0)}
-	s := open(t, t.TempDir(), clock, Config{DesiredGroups: 4, ECGroups: 1, StartupGrace: time.Second})
+	s := open(t, t.TempDir(), clock, Config{DesiredGroups: 4, ECProfiles: []ECProfile{{Code: DefaultCode, Groups: 1}}, StartupGrace: time.Second})
 	for _, n := range sixZones {
 		beat(t, s, n[0], n[1], nil)
 	}

@@ -13,7 +13,7 @@ func TestErasureGroupAndSizeBasedAssignment(t *testing.T) {
 	clock := &fakeClock{now: time.Unix(1_000_000, 0)}
 	// 실제 기동처럼 모든 노드가 알린 뒤에 그룹을 만든다(기동 유예). 유예 없이 노드가 하나씩 붙으면 먼저 붙은
 	// 노드들로만 그룹이 만들어진다 — 그룹은 만들 때 정해지고, 나중에 붙은 노드는 새 그룹·대체로만 쓰인다.
-	s := open(t, t.TempDir(), clock, Config{DesiredGroups: 2, ECGroups: 1, ECMinSize: 1000, StartupGrace: time.Second})
+	s := open(t, t.TempDir(), clock, Config{DesiredGroups: 2, ECProfiles: []ECProfile{{Code: DefaultCode, Groups: 1}}, ECMinSize: 1000, StartupGrace: time.Second})
 	for _, n := range sixZones {
 		beat(t, s, n[0], n[1], nil)
 	}
@@ -58,7 +58,7 @@ func TestErasureGroupAndSizeBasedAssignment(t *testing.T) {
 
 func TestErasureMemberReplacementCarriesShardAndMembers(t *testing.T) {
 	clock := &fakeClock{now: time.Unix(1_000_000, 0)}
-	s := open(t, t.TempDir(), clock, Config{DesiredGroups: 1, ECGroups: 1, ReplaceAfter: time.Minute})
+	s := open(t, t.TempDir(), clock, Config{DesiredGroups: 1, ECProfiles: []ECProfile{{Code: DefaultCode, Groups: 1}}, ReplaceAfter: time.Minute})
 	for _, n := range sixZones {
 		beat(t, s, n[0], n[1], nil)
 	}
