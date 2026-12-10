@@ -115,9 +115,10 @@ type Store struct {
 	onCorrupt func(id BlobID, group uint32)
 
 	// bg 는 봉인 체크섬 같은 뒤쪽 작업이다. Close 는 closing 을 닫아 멈추게 하고 끝나길 기다린다.
-	bg        sync.WaitGroup
-	closing   chan struct{}
-	closeOnce sync.Once
+	bgMu     sync.Mutex
+	bgClosed bool
+	bg       sync.WaitGroup
+	closing  chan struct{}
 }
 
 func volumePath(dir string, id uint32) string {
@@ -179,6 +180,9 @@ var migrations = []string{
 	// 되살릴 정보와 진단용이다.
 	`ALTER TABLE blobs ADD COLUMN data_shards INTEGER`,
 	`ALTER TABLE blobs ADD COLUMN parity_shards INTEGER`,
+	// 9: 봉인 볼륨의 파일 전체 CRC32C(교재 그림 20, spec 5.4절). 봉인할 때 뒤에서 계산해 적고, 스크러버는 이것이 맞으면
+	// needle 마다 보지 않는다. NULL 이면 모름 — 이 마이그레이션 전에 봉인된 볼륨은 스크러버가 needle 마다 확인한 뒤 채운다.
+	`ALTER TABLE volumes ADD COLUMN file_crc32c INTEGER`,
 }
 
 // Shard 는 소거 코드 조각의 정체다: 몇 번째 조각이고 원래 blob 이 몇 바이트인지, 그룹의 부호(k+m)가 무엇인지.
@@ -292,11 +296,40 @@ func (s *Store) removeOrphanVolumeFiles() error {
 func (s *Store) Close() error {
 	var errs []error
 	errs = append(errs, s.closePool())
-	s.closeOnce.Do(func() { close(s.closing) })
+	s.bgMu.Lock()
+	if !s.bgClosed {
+		s.bgClosed = true
+		close(s.closing)
+	}
+	s.bgMu.Unlock()
 	s.bg.Wait()
 	errs = append(errs, s.handles.closeAll())
 	errs = append(errs, s.db.Close())
 	return errors.Join(errs...)
+}
+
+// background 는 fn 을 뒤에서 돌린다. 닫히는 중이면 돌리지 않는다(Close 가 끝나길 기다린다).
+// 실패는 무시한다 — 봉인 체크섬은 스크러버가 다시 채운다.
+func (s *Store) background(fn func()) {
+	s.bgMu.Lock()
+	defer s.bgMu.Unlock()
+	if s.bgClosed {
+		return
+	}
+	s.bg.Add(1)
+	go func() {
+		defer s.bg.Done()
+		fn()
+	}()
+}
+
+func (s *Store) isClosing() bool {
+	select {
+	case <-s.closing:
+		return true
+	default:
+		return false
+	}
 }
 
 // Ping 은 헬스체크용이다.

@@ -413,6 +413,8 @@ func (s *Server) scrub(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "스크럽 실패")
 		return
 	}
+	s.log.Info("수동 스크럽", "checked", rep.Checked, "bytes", rep.Bytes, "new_corrupt", rep.NewCorrupt,
+		"fast_volumes", rep.FastVolumes, "mismatch_volumes", rep.MismatchVolumes, "backfilled_volumes", rep.BackfilledVolumes)
 	writeJSON(w, rep)
 }
 

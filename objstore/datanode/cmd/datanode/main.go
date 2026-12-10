@@ -107,6 +107,12 @@ func serve(log *slog.Logger, dir string) error {
 		}
 		opts.SealSlack = n
 	}
+	// 봉인 체크섬 계산(spec 5.4절)도 스크럽과 같은 읽기 속도 상한을 쓴다 — 1 GiB 볼륨을 봉인할 때마다 디스크를 독차지하지 않게
+	scrubRateMB, err := strconv.ParseInt(env("DATANODE_SCRUB_RATE_MB", "50"), 10, 64)
+	if err != nil || scrubRateMB < 0 {
+		return fmt.Errorf("DATANODE_SCRUB_RATE_MB 는 0 이상의 정수다")
+	}
+	opts.SealChecksumRate = scrubRateMB << 20
 	st, rep, err := store.Open(dir, opts)
 	if err != nil {
 		return err
@@ -230,9 +236,11 @@ func startScrubbing(ctx context.Context, log *slog.Logger, st *store.Store) erro
 				case err != nil:
 					log.Error("스크럽 실패", "err", err)
 				case rep.NewCorrupt > 0:
-					log.Error("스크럽: 손상된 blob 발견", "new_corrupt", rep.NewCorrupt, "checked", rep.Checked)
+					log.Error("스크럽: 손상된 blob 발견", "new_corrupt", rep.NewCorrupt, "checked", rep.Checked,
+						"mismatch_volumes", rep.MismatchVolumes)
 				default:
-					log.Info("스크럽 완료", "checked", rep.Checked, "bytes", rep.Bytes)
+					log.Info("스크럽 완료", "checked", rep.Checked, "bytes", rep.Bytes, "fast_volumes", rep.FastVolumes,
+						"mismatch_volumes", rep.MismatchVolumes, "backfilled_volumes", rep.BackfilledVolumes)
 				}
 			}
 		}
