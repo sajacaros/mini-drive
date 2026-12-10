@@ -22,6 +22,9 @@
 
 ### 0.2 현재 구성
 
+그림(HTML·PNG): `spec/diagrams/objstore/` — 01 전체 구성, 02 쓰기, 03 읽기, 04 장애·복구·재균형(자리 상태), 05 저장 엔진.
+고칠 때는 `build.py` 를 고치고 `python3 spec/diagrams/objstore/build.py && node spec/diagrams/objstore/export.mjs`.
+
 ```
  boto3 ───▶ ┌─ API 서비스 (Spring Boot 4 · JDK 25, compose: objectStorage) ─┐
  nginx ───▶ │ SigV4 · S3 해석 · XML · 메타데이터 · 데이터 라우팅(BlobStore)   │──▶ PostgreSQL `objstore` DB
