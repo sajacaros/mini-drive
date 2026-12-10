@@ -14,7 +14,7 @@ import (
 //	과적 노드 = m(n) > ⌈M/N⌉ — 자리 M 개를 노드 N 개에 아무리 고르게 나눠도 어떤 노드는 ⌈M/N⌉ 개를 갖는다(비둘기집).
 //	           그보다 많으면 그 노드는 피할 수 있는 만큼 더 쥐고 있다.
 //	겹침       = 노드를 2개 이상 공유하는 복제 그룹 쌍 — 그 두 노드를 함께 잃으면 두 그룹이 한꺼번에 사본 하나로 떨어진다.
-//	           소거 코드 그룹은 넓어서(8+4 는 노드 14개 중 12개) 겹칠 수밖에 없어 세지 않는다.
+//	           소거 코드 그룹은 넓어서(8+4 는 노드 15개 중 12개) 겹칠 수밖에 없어 세지 않는다.
 //	           얼마나 겹쳤는지는 Σ max(0, 공유 노드 수 − 1) 로 센다(겹침 초과분) — 세 노드를 다 공유하는 두 그룹은 2,
 //	           한 자리를 옮기면 1 로 준다(쌍의 수로만 세면 첫 옮기기가 나아진 것으로 보이지 않는다).
 //	몰린 그룹 = 과적 노드를 구성원으로 갖거나, 겹침에 든 복제 그룹.
@@ -281,21 +281,31 @@ func (s *Service) mayLeave(node string, cur balance, partners []uint32) bool {
 	return false
 }
 
-// moveTargets 는 그룹 g 의 position 자리를 받을 수 있는 노드다: 살아 있고 의심받지 않고, 그룹의 다른 구성원과 zone 이
-// 다르고, 그 그룹의 blob 을 하나도 갖고 있지 않으며 옛 구성원 기록도 없다(지워야 할 옛 사본·다른 자리 조각이 섞이지 않게).
+// moveTargets 는 그룹 g 의 position 자리를 받을 수 있는 노드다: 살아 있고 의심받지 않고, 그 그룹의 blob 을 하나도 갖고
+// 있지 않으며 옛 구성원 기록도 없고(지워야 할 옛 사본·다른 자리 조각이 섞이지 않게), 그룹의 다른 구성원과 호스트가
+// 다르고 받아도 그 DC 가 DC 상한을 넘지 않는다(spec 6.5절). 클러스터 구성으로 상한을 지킬 수 없는 작은 클러스터에서는
+// 호스트 분리·상한 대신 "그룹의 가장 붐비는 DC 보다 더 붐비게 하지 않는다"만 지킨다. 받는 노드를 줄이기만 하므로
+// improves 의 수렴(흔들림 없음)은 그대로다.
 func (s *Service) moveTargets(g *Group, position int) []*Node {
-	zones := map[string]bool{}
-	for i, m := range g.Members {
-		if i == position {
-			continue
-		}
-		if n := s.nodes[m.NodeID]; n != nil {
-			zones[n.Zone] = true
+	var others []*Node
+	for i, n := range s.memberNodes(g) {
+		if i != position {
+			others = append(others, n)
 		}
 	}
+	sp := s.spreadOf(g)
+	strict := s.topologyAllows(sp)
+	worst := 0
+	for _, c := range dcCounts(s.memberNodes(g)) {
+		worst = max(worst, c)
+	}
+	inDC := dcCounts(others)
 	var out []*Node
 	for _, n := range s.upNodes() {
-		if s.suspected(n) || s.isMember(g, n.ID) || zones[n.Zone] || n.Groups[g.ID] > 0 || s.formerMembers[g.ID][n.ID] {
+		if s.suspected(n) || s.isMember(g, n.ID) || n.Groups[g.ID] > 0 || s.formerMembers[g.ID][n.ID] {
+			continue
+		}
+		if strict && !sp.fits(n, others) || !strict && inDC[n.DC]+1 > max(sp.cap, worst) {
 			continue
 		}
 		out = append(out, n)

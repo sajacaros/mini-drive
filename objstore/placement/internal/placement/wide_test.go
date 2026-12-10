@@ -65,7 +65,7 @@ func TestParseECProfiles(t *testing.T) {
 	}
 }
 
-func TestCreatesGroupsPerCodeAcrossDistinctZones(t *testing.T) {
+func TestCreatesGroupsPerCodeAcrossDistinctDCs(t *testing.T) {
 	s, _, _ := wideCluster(t, Config{DesiredGroups: 4, ECProfiles: wideProfiles})
 	replicas := 0
 	for _, g := range s.Map().Groups {
@@ -83,10 +83,10 @@ func TestCreatesGroupsPerCodeAcrossDistinctZones(t *testing.T) {
 		g := ecGroupOf(t, s, code.K, code.M)
 		zones := map[string]bool{}
 		for _, m := range g.Members {
-			zones[s.nodes[m.NodeID].Zone] = true
+			zones[s.nodes[m.NodeID].DC] = true
 		}
 		if len(g.Members) != code.K+code.M || len(zones) != code.K+code.M || !g.Writable {
-			t.Fatalf("%s 그룹은 서로 다른 zone 의 노드 %d 개여야 한다: %+v", code, code.K+code.M, g)
+			t.Fatalf("%s 그룹은 서로 다른 DC 의 노드 %d 개여야 한다(DC 가 넉넉하면 고르게): %+v", code, code.K+code.M, g)
 		}
 	}
 }
@@ -174,7 +174,7 @@ func TestAssignWithSingleProfileUsesItForAllECSizes(t *testing.T) {
 
 // 14 노드면 8+4 그룹(12 노드) 밖에 노드가 둘 남는다 — 구성원 하나를 잃으면 그 중 하나가 대체 구성원이 되어
 // 자기 조각을 재구성한다. 4+2 그룹도 마찬가지로 대체된다.
-func TestWideGroupMemberIsReplacedByASpareZone(t *testing.T) {
+func TestWideGroupMemberIsReplacedByASpareDC(t *testing.T) {
 	s, clock, _ := wideCluster(t, Config{DesiredGroups: 4, ECProfiles: wideProfiles, ReplaceAfter: time.Minute})
 	wide := ecGroupOf(t, s, 8, 4)
 	narrow := ecGroupOf(t, s, 4, 2)
@@ -191,12 +191,13 @@ func TestWideGroupMemberIsReplacedByASpareZone(t *testing.T) {
 		}
 	}
 	lost := wide.Members[lostPosition].NodeID
-	clock.advance(2 * time.Minute)
-	for _, n := range fourteenZones() {
-		if n[0] != lost {
-			beat(t, s, n[0], n[1], nil)
+	passBeating(clock, 2*time.Minute, func() {
+		for _, n := range fourteenZones() {
+			if n[0] != lost {
+				beat(t, s, n[0], n[1], nil)
+			}
 		}
-	}
+	})
 	for _, check := range []struct {
 		before   GroupView
 		position int
@@ -211,12 +212,12 @@ func TestWideGroupMemberIsReplacedByASpareZone(t *testing.T) {
 		}
 		zones := map[string]bool{}
 		for _, m := range after.Members {
-			zones[s.nodes[m.NodeID].Zone] = true
+			zones[s.nodes[m.NodeID].DC] = true
 		}
 		if len(zones) != len(after.Members) {
-			t.Fatalf("대체 구성원이 다른 구성원과 zone 이 겹친다 %+v", after)
+			t.Fatalf("대체 구성원이 다른 구성원과 DC 가 겹친다(DC 마다 노드 하나라 고르게 퍼져야 한다) %+v", after)
 		}
-		r := reply(t, s, replacement.NodeID, s.nodes[replacement.NodeID].Zone, nil)
+		r := reply(t, s, replacement.NodeID, s.nodes[replacement.NodeID].DC, nil)
 		var in *SyncInstruction
 		for i := range r.Sync {
 			if r.Sync[i].Group == after.ID {

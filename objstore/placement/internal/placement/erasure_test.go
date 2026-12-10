@@ -71,12 +71,13 @@ func TestErasureMemberReplacementCarriesShardAndMembers(t *testing.T) {
 			ecID, lost = g.ID, g.Members[lostPosition].NodeID
 		}
 	}
-	clock.advance(2 * time.Minute)
-	for _, n := range append(sixZones, [2]string{"dn7", "g"}) {
-		if n[0] != lost {
-			beat(t, s, n[0], n[1], nil)
+	passBeating(clock, 2*time.Minute, func() {
+		for _, n := range append(sixZones, [2]string{"dn7", "g"}) {
+			if n[0] != lost {
+				beat(t, s, n[0], n[1], nil)
+			}
 		}
-	}
+	})
 	r := reply(t, s, "dn7", "g", nil)
 	var in *SyncInstruction
 	for i := range r.Sync {

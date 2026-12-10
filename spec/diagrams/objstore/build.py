@@ -220,9 +220,9 @@ def write(slug, svg: Svg, eyebrow, sub, ref):
 def overview():
     s = Svg("objstore-overview", 1200, 640, "objstore 전체 구성",
             "Mini Drive 백엔드와 nginx 가 S3 로 API 서비스를 부르고, API 서비스가 PostgreSQL 에 메타데이터를, "
-            "배치 서비스에 그룹 배정을 묻고, 데이터 노드 14개에 blob 을 읽고 쓰며, 데이터 노드는 배치 서비스에 하트비트를 보내는 구성도.")
+            "배치 서비스에 그룹 배정을 묻고, 데이터 노드 15개(DC 3개 × 호스트 5개)에 blob 을 읽고 쓰며, 데이터 노드는 배치 서비스에 하트비트를 보내는 구성도.")
     s.zone(24, 176, 200, 216, "MINI DRIVE")
-    s.zone(560, 216, 616, 336, "DATA NODES × 14 · ZONE A~N")
+    s.zone(560, 216, 616, 336, "DATA NODES × 15 · DC 3 × HOST 5")
 
     # 화살표
     s.path("M 208,240 H 280", "link"); s.label(244, 240, "S3", "link")
@@ -240,18 +240,19 @@ def overview():
     s.node(280, 456, 160, 72, "store", "DB", "PostgreSQL", ["objstore DB", "버킷 · 객체 · 세그먼트"])
     s.node(600, 64, 240, 64, "backend", "CTL", "배치 서비스", ["하트비트 · 그룹 · 대체 · 재균형"])
 
-    # 데이터 노드 격자
-    for i in range(14):
-        row, col = divmod(i, 7)
-        x, y = 584 + col * 80, 248 + row * 56
-        s.raw(f'<rect x="{x}" y="{y}" width="64" height="40" rx="4" fill="#ffffff" stroke="{INK}" stroke-width="0.8"/>')
-        s.text(x + 32, y + 18, f"dn{i + 1}", size=10, color=INK, weight="600")
-        s.text(x + 32, y + 32, f"zone {chr(97 + i)}", size=8, color=SOFT, mono=True)
+    # 데이터 노드 격자 — 가상 클러스터 맵(교재 그림 9): 한 줄이 DC 하나, 칸 하나가 호스트(= 데이터 노드) 하나
+    for i in range(15):
+        row, col = divmod(i, 5)
+        x, y = 648 + col * 100, 244 + row * 44
+        if col == 0:
+            s.text(608, y + 22, f"dc{row + 1}", size=10, color=MUTED, mono=True, weight="600")
+        s.raw(f'<rect x="{x}" y="{y}" width="80" height="34" rx="4" fill="#ffffff" stroke="{INK}" stroke-width="0.8"/>')
+        s.text(x + 40, y + 21, f"dn{i + 1}", size=10, color=INK, weight="600")
     s.text(868, 386, "노드마다 · 볼륨 파일(needle 이어 쓰기) + data.db(SQLite object_mapping)", size=9, color=MUTED, mono=True)
     # 그룹 칩
-    chips = [("복제 그룹 × 4", "3노드 · 1 MiB 미만", "store"),
-             ("4+2 그룹 × 1", "6노드 · 1–4 MiB", "store"),
-             ("8+4 그룹 × 1", "12노드 · 4 MiB 이상", "focal")]
+    chips = [("복제 그룹 × 4", "3노드(1/1/1) · 1 MiB 미만", "store"),
+             ("4+2 그룹 × 1", "6노드(2/2/2) · 1–4 MiB", "store"),
+             ("8+4 그룹 × 1", "12노드(4/4/4) · 4 MiB 이상", "focal")]
     for i, (a, b, k) in enumerate(chips):
         x = 584 + i * 192
         fill, stroke, *_ = KIND[k]
@@ -259,12 +260,12 @@ def overview():
         s.text(x + 88, 426, a, size=11, color=INK, weight="600")
         s.text(x + 88, 442, b, size=9, color=MUTED, mono=True)
     s.text(868, 484, "그룹 = 같은 데이터를 나눠 가진 노드 묶음 · blob 주소 = (그룹, UUID)", size=10, color=INK)
-    s.text(868, 504, "구성원은 서로 다른 zone · 쓰기는 구성원 전원 성공 후 응답", size=9, color=MUTED, mono=True)
+    s.text(868, 504, "구성원은 호스트가 모두 다르고 한 DC 에 상한(m · 복제 2) 이하 · 쓰기는 전원 성공 후 응답", size=9, color=MUTED, mono=True)
     s.text(868, 524, "구성원 순서 = 주 노드(복제) / 조각 번호(소거 코드)", size=9, color=MUTED, mono=True)
 
     s.legend(588, [("focal", "중심 서비스"), ("backend", "제어 서비스"), ("store", "저장소"), ("input", "호출자"),
                    ("link", "S3 요청"), ("accent", "데이터 경로"), ("muted", "제어 요청"), ("dashed", "지시(하트비트 응답)")])
-    write("01-overview", s, "Architecture · objstore", "S3 호환 객체 저장소 — 교재 9장 구조를 단일 머신 14노드로 구현", "0.2 · 2")
+    write("01-overview", s, "Architecture · objstore", "S3 호환 객체 저장소 — 교재 9장 구조를 단일 머신 15노드(DC 3 × 호스트 5)로 구현", "0.2 · 2")
 
 
 # ═══════════════════════════════════════════════════════════════════════════

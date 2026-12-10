@@ -1,12 +1,15 @@
 package placement
 
 import (
+	"fmt"
 	"time"
 )
 
 // 장애 복구(spec/objstore-design.md 8.4절, 교재 9장 "장애 처리").
 //
 //  1. 대체: ReplaceAfter 넘게 다운인 구성원을 그룹에 없는 건강한 노드로 바꾼다. 새 구성원은 Syncing 이다.
+//     DC 상한·호스트 분리를 지키는 노드만 받는다(spec 6.5절) — 호스트 하나를 잃으면 같은 DC 의 예비 호스트가 받고,
+//     DC 하나가 통째 내려가면 받을 노드가 없어 그룹은 모자란 채로(읽기만) 남는다.
 //  2. 재복제: Syncing 구성원에게 하트비트 응답으로 "이 그룹을 이 출처에서 채워라"를 보낸다. 다 채웠다고 알리면 InSync.
 //  3. 정리: 대체된 뒤 돌아온 노드에게 그 그룹을 지우라고 알린다. 단, 그룹이 다시 온전해진(전원 InSync) 뒤에만 —
 //     그 전에는 돌아온 노드의 사본도 마지막 보루일 수 있다.
@@ -76,10 +79,18 @@ func (s *Service) replaceLostMembers() error {
 				}
 				continue
 			}
-			replacement := s.pickNodes(s.otherMembers(g, i), 1)
+			replacement := s.pickNodes(s.otherMembers(g, i), 1, s.spreadOf(g).withSettle(s.cfg.NodeTimeout))
+			key := fmt.Sprintf("%d/%d/%s", g.ID, i, m.NodeID)
 			if len(replacement) == 0 {
-				continue // 대신할 노드가 없다. 노드가 붙으면 다시 시도한다
+				// 대신할 노드가 없다. 노드가 붙거나 돌아오면 다시 시도한다(경고는 처음 한 번만)
+				if !s.blockedRepair[key] {
+					s.blockedRepair[key] = true
+					s.cfg.Log.Warn("다운 구성원을 대체할 노드가 없다 — DC 상한·호스트 분리를 지키는 후보가 없어 그룹을 모자란 채로 둔다",
+						"group", g.ID, "lost", m.NodeID, "dc", dcOf(n), "dc_cap", s.dcCap(g))
+				}
+				continue
 			}
+			delete(s.blockedRepair, key)
 			if err := s.recordFormer(g.ID, m.NodeID); err != nil {
 				return err
 			}
@@ -97,7 +108,7 @@ func (s *Service) replaceLostMembers() error {
 func (s *Service) fillUnderReplicated() error {
 	for _, g := range s.sortedGroups() {
 		for len(g.Members) < s.groupSize(g) {
-			extra := s.pickNodes(s.otherMembers(g, -1), 1)
+			extra := s.pickNodes(s.otherMembers(g, -1), 1, s.spreadOf(g))
 			if len(extra) == 0 {
 				break
 			}
@@ -198,7 +209,8 @@ func (s *Service) isMember(g *Group, nodeID string) bool {
 	return false
 }
 
-// otherMembers 는 skip 번째를 뺀 구성원 노드들이다(대체 후보가 그들과 zone 이 겹치지 않게).
+// otherMembers 는 skip 번째를 뺀 구성원 노드들이다(대체 후보가 그들과 호스트가 겹치지 않고 DC 상한을 넘지 않게 —
+// 내려간 구성원도 그 DC 의 자리로 센다).
 // 옮기는 중이면 옮겨 받는 노드도 넣는다 — 그 노드가 같은 그룹의 다른 자리 대체로 뽑히지 않게.
 func (s *Service) otherMembers(g *Group, skip int) []*Node {
 	var out []*Node
@@ -241,6 +253,13 @@ func (s *Service) recordFormer(group uint32, nodeID string) error {
 	}
 	s.formerMembers[group][nodeID] = true
 	return nil
+}
+
+func dcOf(n *Node) string {
+	if n == nil {
+		return ""
+	}
+	return n.DC
 }
 
 func lastSeen(n *Node) time.Time {

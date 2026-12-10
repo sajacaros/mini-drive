@@ -1,7 +1,8 @@
 // Package placement 는 배치 서비스다(spec/objstore-design.md 6절, 교재 9장 "배치 서비스").
 //
-// 데이터 노드의 하트비트로 가상 클러스터 맵을 유지하고, 서로 다른 장애 도메인(zone)의 노드를 묶어
-// 복제 그룹을 만들고, 쓰기마다 쓸 수 있는 그룹을 정해 준다. 상태는 자체 SQLite 에 둔다.
+// 데이터 노드의 하트비트로 가상 클러스터 맵(교재 그림 9: Root → DC → Host → Partition, spec 6.5절)을 유지하고,
+// 한 DC 에 몰리지 않게(DC 상한) 서로 다른 호스트의 노드를 묶어 그룹을 만들고, 쓰기마다 쓸 수 있는 그룹을 정해 준다.
+// 상태는 자체 SQLite 에 둔다.
 package placement
 
 import (
@@ -118,13 +119,21 @@ func (c *Config) fill() {
 
 // Node 는 클러스터 맵의 데이터 노드다.
 type Node struct {
-	ID            string
-	URL           string
-	Zone          string
+	ID  string
+	URL string
+	// DC·Host 는 클러스터 맵의 위치다(spec 6.5절). 그룹의 구성원은 호스트가 모두 다르고, 한 DC 에 DC 상한(dcCap)
+	// 넘게 들지 않는다. 지금은 컨테이너 하나 = 데이터 노드 하나 = 호스트 하나라 Host 의 기본값은 노드 id 다.
+	DC            string
+	Host          string
 	CapacityBytes uint64
 	FreeBytes     uint64
 	LastSeen      time.Time
-	Groups        map[uint32]int // 그룹 id → 노드가 가진 blob 수(하트비트 보고)
+	// UpSince 는 이번에 살아난(처음 붙었거나 다운에서 돌아온) 하트비트 시각이다. 메모리만 — 대체 후보의 안정 조건에 쓴다
+	UpSince time.Time
+	Groups  map[uint32]int // 그룹 id → 노드가 가진 blob 수(하트비트 보고)
+	// Volumes 는 노드 안의 볼륨 파일(교재 그림 9 의 Partition)이다. 하트비트마다 바뀌어 저장하지 않는다 — 맵에 보여 주기만
+	// 하고 배치는 이 층을 보지 않는다(Ceph CRUSH 처럼 장애 도메인은 호스트, 디스크는 잎).
+	Volumes []VolumeView
 	// SuspectedAt 은 데이터 경로(API·데이터 노드)가 이 노드에 닿지 못했다고 알리고 배치 서비스도 닿지 못함을 확인한
 	// 시각이다(spec 8.2절). 그 뒤 하트비트가 오기 전까지는 쓰기 배정에서 빼고, 클러스터 맵에 suspect 로 실어 읽기에서
 	// 뒤로 미룬다 — 하트비트 시간 초과(다운 판정)를 기다리지 않으려고. 대체(재복제)의 판단에는 쓰지 않는다. 저장하지 않는다.
@@ -230,6 +239,8 @@ type Service struct {
 	nextRR int // 쓰기 그룹 배정 순번(round-robin)
 	// formerMembers 는 대체된 옛 구성원이다. 돌아오면 그 그룹을 지우게 한다.
 	formerMembers map[uint32]map[string]bool
+	// blockedRepair 는 대체 후보가 없어 경고를 남긴 자리다("그룹/자리/노드"). 같은 경고를 조정마다 되풀이하지 않으려고. 메모리만
+	blockedRepair map[string]bool
 	// lastRebalance 는 마지막으로 옮길 것을 찾은 시각이다(RebalanceInterval).
 	lastRebalance time.Time
 	// probes 는 진행 중인 확인 탐침이다(노드 id → 탐침). 같은 노드에 대한 보고는 하나의 탐침을 함께 기다린다.
@@ -247,7 +258,7 @@ func Open(path string, cfg Config) (*Service, error) {
 	db.SetMaxOpenConns(1)
 	if _, err := db.Exec(`
 CREATE TABLE IF NOT EXISTS nodes (
-  id TEXT PRIMARY KEY, url TEXT NOT NULL, zone TEXT NOT NULL,
+  id TEXT PRIMARY KEY, url TEXT NOT NULL, dc TEXT NOT NULL DEFAULT '', host TEXT NOT NULL DEFAULT '',
   capacity INTEGER NOT NULL, free INTEGER NOT NULL, last_seen INTEGER NOT NULL, groups_json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS groups (id INTEGER PRIMARY KEY, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS members (
@@ -272,8 +283,12 @@ CREATE TABLE IF NOT EXISTS moves (group_id INTEGER PRIMARY KEY, position INTEGER
 			return nil, err
 		}
 	}
+	if err := migrateNodeZone(db); err != nil {
+		db.Close()
+		return nil, err
+	}
 	s := &Service{cfg: cfg, db: db, started: cfg.Now(), nodes: map[string]*Node{}, groups: map[uint32]*Group{},
-		formerMembers: map[uint32]map[string]bool{}, probes: map[string]*probeCall{},
+		formerMembers: map[uint32]map[string]bool{}, blockedRepair: map[string]bool{}, probes: map[string]*probeCall{},
 		cooling: map[uint32]time.Time{}}
 	if err := s.load(); err != nil {
 		db.Close()
@@ -285,7 +300,7 @@ CREATE TABLE IF NOT EXISTS moves (group_id INTEGER PRIMARY KEY, position INTEGER
 func (s *Service) Close() error { return s.db.Close() }
 
 func (s *Service) load() error {
-	rows, err := s.db.Query(`SELECT id, url, zone, capacity, free, last_seen, groups_json FROM nodes`)
+	rows, err := s.db.Query(`SELECT id, url, dc, host, capacity, free, last_seen, groups_json FROM nodes`)
 	if err != nil {
 		return err
 	}
@@ -293,11 +308,12 @@ func (s *Service) load() error {
 		n := &Node{}
 		var lastSeen int64
 		var groupsJSON string
-		if err := rows.Scan(&n.ID, &n.URL, &n.Zone, &n.CapacityBytes, &n.FreeBytes, &lastSeen, &groupsJSON); err != nil {
+		if err := rows.Scan(&n.ID, &n.URL, &n.DC, &n.Host, &n.CapacityBytes, &n.FreeBytes, &lastSeen, &groupsJSON); err != nil {
 			rows.Close()
 			return err
 		}
 		n.LastSeen = time.UnixMilli(lastSeen)
+		n.DC, n.Host = dcName(n.DC), hostName(n.Host, n.ID)
 		n.Groups = decodeGroupCounts(groupsJSON)
 		s.nodes[n.ID] = n
 	}
@@ -356,11 +372,13 @@ func (s *Service) load() error {
 type HeartbeatReport struct {
 	ID            string
 	URL           string
-	Zone          string
+	DC            string // 비면 "default"
+	Host          string // 비면 노드 id
 	CapacityBytes uint64
 	FreeBytes     uint64
 	Groups        map[uint32]int
 	SyncedGroups  []uint32 // 재복제를 다 마친 그룹
+	Volumes       []VolumeView
 }
 
 // Heartbeat 는 노드 상태를 갱신하고 클러스터 맵을 맞춘 뒤, 그 노드가 할 일(재복제·옛 그룹 정리)을 돌려준다.
@@ -374,12 +392,20 @@ func (s *Service) Heartbeat(hb HeartbeatReport) (HeartbeatReply, error) {
 	if n == nil {
 		n = &Node{ID: hb.ID}
 		s.nodes[hb.ID] = n
-		s.cfg.Log.Info("새 데이터 노드", "id", hb.ID, "zone", hb.Zone, "url", hb.URL)
+		s.cfg.Log.Info("새 데이터 노드", "id", hb.ID, "dc", dcName(hb.DC), "host", hostName(hb.Host, hb.ID), "url", hb.URL)
+	} else if n.DC != dcName(hb.DC) || n.Host != hostName(hb.Host, hb.ID) {
+		s.cfg.Log.Warn("데이터 노드의 위치가 바뀌었다 — 이미 든 그룹은 그대로 둔다", "id", hb.ID,
+			"dc", n.DC+" → "+dcName(hb.DC), "host", n.Host+" → "+hostName(hb.Host, hb.ID))
 	}
-	n.URL, n.Zone, n.CapacityBytes, n.FreeBytes = hb.URL, hb.Zone, hb.CapacityBytes, hb.FreeBytes
+	if !s.isUp(n) || n.UpSince.IsZero() {
+		n.UpSince = s.cfg.Now()
+	}
+	n.URL, n.DC, n.Host, n.CapacityBytes, n.FreeBytes = hb.URL, dcName(hb.DC), hostName(hb.Host, hb.ID), hb.CapacityBytes, hb.FreeBytes
 	n.LastSeen = s.cfg.Now()
 	n.Groups = hb.Groups
-	if _, err := s.db.Exec(`INSERT OR REPLACE INTO nodes VALUES (?,?,?,?,?,?,?)`, n.ID, n.URL, n.Zone,
+	n.Volumes = hb.Volumes
+	if _, err := s.db.Exec(`INSERT OR REPLACE INTO nodes(id, url, dc, host, capacity, free, last_seen, groups_json)
+		VALUES (?,?,?,?,?,?,?,?)`, n.ID, n.URL, n.DC, n.Host,
 		n.CapacityBytes, n.FreeBytes, n.LastSeen.UnixMilli(), encodeGroupCounts(n.Groups)); err != nil {
 		return HeartbeatReply{}, err
 	}
@@ -450,8 +476,9 @@ func kindOf(g *Group) groupKind { return groupKind{Scheme: g.Scheme, Code: g.Cod
 // createMissingGroups 는 kind 그룹이 want 개가 될 때까지 만든다. 노드가 모자라면 멈췄다가 다음에 다시 한다.
 func (s *Service) createMissingGroups(kind groupKind, want int) error {
 	for s.countGroups(kind) < want {
-		size := s.groupSize(&Group{Scheme: kind.Scheme, Code: kind.Code})
-		members := s.pickNodes(nil, size)
+		g := &Group{Scheme: kind.Scheme, Code: kind.Code}
+		size := s.groupSize(g)
+		members := s.pickNodes(nil, size, s.spreadOf(g))
 		if len(members) < size {
 			return nil
 		}
@@ -489,7 +516,7 @@ func (s *Service) adoptReportedGroups() error {
 				continue
 			}
 			owner := []*Node{n}
-			others := s.pickNodes(owner, s.cfg.Replicas-1)
+			others := s.pickNodes(owner, s.cfg.Replicas-1, s.spreadOf(&Group{Scheme: SchemeReplica}))
 			if err := s.createGroup(g, groupKind{Scheme: SchemeReplica}, append(owner, others...), map[string]string{n.ID: InSync}); err != nil {
 				return err
 			}
@@ -544,35 +571,45 @@ func (s *Service) nextGroupID() uint32 {
 	return max + 1
 }
 
-// pickNodes 는 already 와 다른 zone 의 건강한 노드를 n 개 고른다. 하나씩 고르며 매번 이 순서로 비교한다:
+// pickNodes 는 already(그룹에 이미 든 구성원 — 내려간 노드도 그 DC 의 자리로 센다)에 더할 건강한 노드를 n 개 고른다.
+// 지킬 것(spread.fits): 호스트가 already 와 겹치지 않고, 더해도 그 DC 의 구성원이 DC 상한(sp.cap)을 넘지 않는다.
+// 하나씩 고르며 매번 이 순서로 비교한다:
+//  0. 이 그룹의 구성원이 가장 적은 DC 의 노드 — DC 마다 고르게(3 DC 면 복제 1/1/1, 4+2 2/2/2, 8+4 4/4/4).
 //  1. 이미 고른 노드들과 같은 그룹에 함께 들어 있는 횟수가 적은 노드 — 같은 노드 묶음이 여러 그룹에 되풀이되지
 //     않게 한다. 묶음이 퍼져야 노드 둘을 잃었을 때 여러 그룹이 함께 다치지 않고, 복구도 여러 노드로 나뉜다.
 //  2. 소속 그룹이 적은 노드, 3. 여유 공간이 큰 노드, 4. id.
 //
-// zone 이 모자라면 같은 zone 이라도 다른 노드를 쓴다(장애 도메인 분리를 포기하는 것이므로 경고를 남긴다).
-func (s *Service) pickNodes(already []*Node, n int) []*Node {
+// 지킬 것을 만족하는 노드가 모자라면: 클러스터 구성(알려진 모든 노드)으로도 DC 상한을 지킬 수 없을 때만(DC 하나뿐인
+// 개발·테스트 구성 등, topologyAllows) 상한·호스트 분리를 포기하고 다른 노드를 쓴다(경고를 남긴다). 구성으로는 지킬 수
+// 있는데 지금 노드가 모자란 것(DC 하나가 통째 내려감 등)이면 고르지 않는다 — 그룹은 모자란 채로 두고 노드가 돌아오길 기다린다.
+func (s *Service) pickNodes(already []*Node, n int, sp spread) []*Node {
 	used := map[string]bool{}
-	usedZones := map[string]bool{}
 	picked := append([]*Node{}, already...)
 	for _, a := range already {
-		used[a.ID], usedZones[a.Zone] = true, true
+		used[a.ID] = true
 	}
 	memberships := s.membershipCounts()
 	together := s.togetherCounts()
+	passes := 1
+	if !s.topologyAllows(sp) {
+		passes = 2
+	}
 	var out []*Node
-	for pass := 0; pass < 2 && len(out) < n; pass++ {
+	for pass := 0; pass < passes && len(out) < n; pass++ {
 		for len(out) < n {
+			dcs := dcCounts(picked)
 			var best *Node
 			bestShared := 0
 			for _, c := range s.upNodes() {
-				if used[c.ID] || (pass == 0 && usedZones[c.Zone]) {
+				if used[c.ID] || (pass == 0 && !sp.fits(c, picked)) || !s.settled(c, sp.settle) {
 					continue
 				}
 				shared := 0
 				for _, p := range picked {
 					shared += together[pairKey(c.ID, p.ID)]
 				}
-				if best == nil || better(c, shared, best, bestShared, memberships) {
+				if best == nil || dcs[c.DC] < dcs[best.DC] ||
+					(dcs[c.DC] == dcs[best.DC] && better(c, shared, best, bestShared, memberships)) {
 					best, bestShared = c, shared
 				}
 			}
@@ -580,14 +617,100 @@ func (s *Service) pickNodes(already []*Node, n int) []*Node {
 				break
 			}
 			if pass == 1 {
-				s.cfg.Log.Warn("zone 이 모자라 같은 zone 의 노드를 한 그룹에 넣는다", "node", best.ID, "zone", best.Zone)
+				s.cfg.Log.Warn("클러스터가 작아 DC 상한·호스트 분리를 지킬 수 없다 — 그래도 그룹에 넣는다",
+					"node", best.ID, "dc", best.DC, "host", best.Host, "dc_cap", sp.cap, "group_size", sp.size)
 			}
 			out = append(out, best)
 			picked = append(picked, best)
-			used[best.ID], usedZones[best.Zone] = true, true
+			used[best.ID] = true
 		}
 	}
 	return out
+}
+
+// spread 는 그룹 하나의 퍼뜨리기 규칙이다: 구성원 size 개, 한 DC 에 cap 개까지. settle 이 있으면 그만큼 계속 살아 있던
+// 노드만 고른다(대체용, withSettle).
+type spread struct {
+	size, cap int
+	settle    time.Duration
+}
+
+// withSettle 은 대체 후보를 NodeTimeout 넘게 살아 있던 노드로 묶는다. DC 가 통째 돌아올 때 먼저 하트비트를 보낸 호스트가
+// 아직 하트비트 전인 같은 DC 의 호스트를 "대체"해 조각 하나를 통째 다시 만드는 일을 막는다(잠깐 내려갔던 노드는
+// 몇 초 안에 함께 돌아온다). 새 그룹 만들기는 기동 유예가 같은 일을 한다.
+func (sp spread) withSettle(d time.Duration) spread {
+	sp.settle = d
+	return sp
+}
+
+func (s *Service) settled(n *Node, d time.Duration) bool {
+	return d <= 0 || !n.UpSince.After(s.cfg.Now().Add(-d))
+}
+
+// dcCap 은 한 DC 에 둘 수 있는 그룹 구성원 수다 — DC 하나를 통째 잃어도 데이터를 잃지 않는 최대치(spec 6.5절).
+// 소거 코드 k+m 은 m(아무 m 조각을 잃어도 복원), 복제 r 은 r−1(사본 하나는 남는다).
+func (s *Service) dcCap(g *Group) int {
+	if g.Scheme == SchemeEC {
+		return g.Code.M
+	}
+	return max(1, s.cfg.Replicas-1)
+}
+
+func (s *Service) spreadOf(g *Group) spread { return spread{size: s.groupSize(g), cap: s.dcCap(g)} }
+
+// fits 는 노드 c 를 구성원 members 에 더해도 되는지다: 호스트가 겹치지 않고, c 의 DC 가 상한 아래다.
+func (sp spread) fits(c *Node, members []*Node) bool {
+	inDC := 0
+	for _, m := range members {
+		if m.ID == c.ID || (m.Host != "" && m.Host == c.Host) {
+			return false
+		}
+		if m.DC == c.DC {
+			inDC++
+		}
+	}
+	return inDC < sp.cap
+}
+
+// topologyAllows 는 알려진 모든 노드(내려간 노드 포함)로 그룹 sp 를 DC 상한·호스트 분리를 지켜 만들 수 있는지다:
+// Σ_DC min(상한, DC 의 호스트 수) ≥ 그룹 크기. 내려간 노드도 세는 건, DC 하나가 잠깐 통째 내려갔다고 상한을 버리고
+// 다른 DC 로 대체하면 그 DC 들에 구성원이 몰려 다음 DC 장애에 데이터를 잃기 때문이다.
+func (s *Service) topologyAllows(sp spread) bool {
+	hosts := map[string]map[string]bool{}
+	for _, n := range s.nodes {
+		if hosts[n.DC] == nil {
+			hosts[n.DC] = map[string]bool{}
+		}
+		hosts[n.DC][hostName(n.Host, n.ID)] = true
+	}
+	total := 0
+	for _, h := range hosts {
+		total += min(sp.cap, len(h))
+	}
+	return total >= sp.size
+}
+
+// dcCounts 는 노드들의 DC 별 수다.
+func dcCounts(nodes []*Node) map[string]int {
+	out := map[string]int{}
+	for _, n := range nodes {
+		out[n.DC]++
+	}
+	return out
+}
+
+func dcName(dc string) string {
+	if dc == "" {
+		return "default"
+	}
+	return dc
+}
+
+func hostName(host, id string) string {
+	if host == "" {
+		return id
+	}
+	return host
 }
 
 func better(c *Node, cShared int, b *Node, bShared int, memberships map[string]int) bool {
@@ -804,9 +927,12 @@ func (s *Service) nextWritable(kind groupKind) *Group {
 }
 
 // ClusterMap 은 API 서비스(데이터 라우팅)가 캐시하는 맵이다.
+// API 는 groups 만 읽는다(ClusterMap.java). tree·nodes·balance 는 운영·측정용이다.
 type ClusterMap struct {
 	Groups []GroupView `json:"groups"`
 	Nodes  []NodeView  `json:"nodes"`
+	// Tree 는 교재 그림 9 의 가상 클러스터 맵: Root → DC → Host → Partition(볼륨 파일), spec 6.5절
+	Tree TreeView `json:"tree"`
 	// Balance 는 구성원 자리의 쏠림이다(재균형의 판단 근거, spec 9절). API 는 읽지 않는다 — 운영·측정용
 	Balance BalanceView `json:"balance"`
 }
@@ -821,6 +947,13 @@ type GroupView struct {
 	Members      []MemberView `json:"members"`
 	// Moving 은 진행 중인 계획된 대체다. 옮기는 동안 Members 의 그 자리는 옛 노드(동기화됨, 읽기 대상) 그대로다
 	Moving *MoveView `json:"moving,omitempty"`
+	// DCs 는 DC 별 구성원 수, DCCap 은 한 DC 에 둘 수 있는 구성원 수(spec 6.5절). DCViolation 이면 어떤 DC 가 상한을
+	// 넘었다 — 그 DC 를 통째 잃으면 이 그룹의 데이터를 잃는다(작은 클러스터에서 상한을 포기하고 만든 그룹)
+	DCs         map[string]int `json:"dcs"`
+	DCCap       int            `json:"dc_cap"`
+	DCViolation bool           `json:"dc_violation"`
+	// Degraded 는 그룹이 온전하지 않은 이유다(구성원 다운·재복제 중·대체 후보 없음). 온전하면 빠진다
+	Degraded string `json:"degraded,omitempty"`
 }
 
 type MoveView struct {
@@ -843,12 +976,44 @@ type MemberView struct {
 type NodeView struct {
 	ID            string         `json:"id"`
 	URL           string         `json:"url"`
-	Zone          string         `json:"zone"`
+	DC            string         `json:"dc"`
+	Host          string         `json:"host"`
 	Up            bool           `json:"up"`
+	Suspect       bool           `json:"suspect"`
 	CapacityBytes uint64         `json:"capacity_bytes"`
 	FreeBytes     uint64         `json:"free_bytes"`
 	LastSeen      int64          `json:"last_seen"`
 	Groups        map[string]int `json:"groups"`
+}
+
+// VolumeView 는 데이터 노드의 볼륨 파일 하나다(하트비트 보고, 교재 그림 9 의 Partition).
+type VolumeView struct {
+	ID     uint32 `json:"id"`
+	Bytes  int64  `json:"bytes"`
+	Blobs  int    `json:"blobs"`
+	Sealed bool   `json:"sealed"` // 거짓이면 쓰기 볼륨(이어 쓰는 중)
+}
+
+// TreeView 는 가상 클러스터 맵의 뿌리다(Root). DC 이름 순.
+type TreeView struct {
+	DCs []DCView `json:"dcs"`
+}
+
+type DCView struct {
+	Name    string     `json:"name"`
+	NodesUp int        `json:"nodes_up"`
+	Hosts   []HostView `json:"hosts"`
+}
+
+// HostView 는 호스트 하나다. 지금은 호스트 하나 = 데이터 노드 하나라 노드 정보를 함께 싣는다.
+type HostView struct {
+	Name       string       `json:"name"`
+	NodeID     string       `json:"node_id"`
+	URL        string       `json:"url"`
+	Up         bool         `json:"up"`
+	Suspect    bool         `json:"suspect"`
+	Groups     []uint32     `json:"groups"`     // 이 노드가 구성원인 그룹(옮겨 받는 중인 그룹은 빠진다)
+	Partitions []VolumeView `json:"partitions"` // 볼륨 파일들(쓰기 볼륨 + 봉인 볼륨)
 }
 
 func (s *Service) Map() ClusterMap {
@@ -866,6 +1031,12 @@ func (s *Service) Map() ClusterMap {
 			view.Members = append(view.Members, MemberView{NodeID: m.NodeID, URL: urlOf(n), State: m.State,
 				Up: s.isUp(n), Suspect: s.suspected(n)})
 		}
+		view.DCs = dcCounts(s.memberNodes(g))
+		view.DCCap = s.dcCap(g)
+		for _, c := range view.DCs {
+			view.DCViolation = view.DCViolation || c > view.DCCap
+		}
+		view.Degraded = s.degradedReason(g)
 		cm.Groups = append(cm.Groups, view)
 	}
 	ids := make([]string, 0, len(s.nodes))
@@ -879,11 +1050,116 @@ func (s *Service) Map() ClusterMap {
 		for g, c := range n.Groups {
 			groups[strconv.FormatUint(uint64(g), 10)] = c
 		}
-		cm.Nodes = append(cm.Nodes, NodeView{ID: n.ID, URL: n.URL, Zone: n.Zone, Up: s.isUp(n),
-			CapacityBytes: n.CapacityBytes, FreeBytes: n.FreeBytes, LastSeen: n.LastSeen.UnixMilli(), Groups: groups})
+		cm.Nodes = append(cm.Nodes, NodeView{ID: n.ID, URL: n.URL, DC: n.DC, Host: n.Host, Up: s.isUp(n),
+			Suspect: s.suspected(n), CapacityBytes: n.CapacityBytes, FreeBytes: n.FreeBytes,
+			LastSeen: n.LastSeen.UnixMilli(), Groups: groups})
 	}
+	cm.Tree = s.treeView()
 	cm.Balance = s.balanceView()
 	return cm
+}
+
+// treeView 는 Root → DC → Host → Partition 나무다. 호스트는 DC 안에서 이름 순.
+func (s *Service) treeView() TreeView {
+	memberOf := map[string][]uint32{}
+	for _, g := range s.sortedGroups() {
+		for _, m := range g.Members {
+			memberOf[m.NodeID] = append(memberOf[m.NodeID], g.ID)
+		}
+	}
+	byDC := map[string]*DCView{}
+	for _, n := range s.nodes {
+		dc := byDC[n.DC]
+		if dc == nil {
+			dc = &DCView{Name: n.DC, Hosts: []HostView{}}
+			byDC[n.DC] = dc
+		}
+		up := s.isUp(n)
+		if up {
+			dc.NodesUp++
+		}
+		h := HostView{Name: n.Host, NodeID: n.ID, URL: n.URL, Up: up, Suspect: s.suspected(n),
+			Groups: memberOf[n.ID], Partitions: n.Volumes}
+		if h.Groups == nil {
+			h.Groups = []uint32{}
+		}
+		if h.Partitions == nil {
+			h.Partitions = []VolumeView{}
+		}
+		dc.Hosts = append(dc.Hosts, h)
+	}
+	tree := TreeView{DCs: []DCView{}}
+	for _, dc := range byDC {
+		sort.Slice(dc.Hosts, func(i, j int) bool {
+			if dc.Hosts[i].Name != dc.Hosts[j].Name {
+				return naturalLess(dc.Hosts[i].Name, dc.Hosts[j].Name)
+			}
+			return dc.Hosts[i].NodeID < dc.Hosts[j].NodeID
+		})
+		tree.DCs = append(tree.DCs, *dc)
+	}
+	sort.Slice(tree.DCs, func(i, j int) bool { return naturalLess(tree.DCs[i].Name, tree.DCs[j].Name) })
+	return tree
+}
+
+// naturalLess 는 끝의 숫자를 수로 비교한다(dn2 < dn10).
+func naturalLess(a, b string) bool {
+	ap, an := splitTrailingNumber(a)
+	bp, bn := splitTrailingNumber(b)
+	if ap != bp || an < 0 || bn < 0 {
+		return a < b
+	}
+	return an < bn
+}
+
+func splitTrailingNumber(s string) (string, int) {
+	i := len(s)
+	for i > 0 && s[i-1] >= '0' && s[i-1] <= '9' {
+		i--
+	}
+	if i == len(s) {
+		return s, -1
+	}
+	n, err := strconv.Atoi(s[i:])
+	if err != nil {
+		return s, -1
+	}
+	return s[:i], n
+}
+
+// memberNodes 는 그룹 구성원의 노드다(맵에 없는 노드는 위치를 모르는 빈 노드).
+func (s *Service) memberNodes(g *Group) []*Node {
+	var out []*Node
+	for _, m := range g.Members {
+		if n := s.nodes[m.NodeID]; n != nil {
+			out = append(out, n)
+		} else {
+			out = append(out, &Node{ID: m.NodeID})
+		}
+	}
+	return out
+}
+
+// degradedReason 은 그룹이 온전하지 않은 이유다(온전하면 ""). ReplaceAfter 를 넘긴 다운 구성원이 남아 있다는 건 조정이
+// 대체 후보를 찾지 못했다는 뜻이다 — DC 상한·호스트 분리를 지키는 후보가 없다(DC 가 통째 내려갔거나 예비 호스트가 없다).
+func (s *Service) degradedReason(g *Group) string {
+	var reasons []string
+	if missing := s.groupSize(g) - len(g.Members); missing > 0 {
+		reasons = append(reasons, fmt.Sprintf("구성원 %d 자리 모자람", missing))
+	}
+	now := s.cfg.Now()
+	for _, m := range g.Members {
+		n := s.nodes[m.NodeID]
+		switch {
+		case !s.isUp(n) && now.Sub(lastSeen(n)) > s.cfg.ReplaceAfter:
+			reasons = append(reasons, m.NodeID+" 다운 — DC 상한·호스트 분리를 지키는 대체 후보 없음")
+		case !s.isUp(n):
+			reasons = append(reasons, m.NodeID+" 다운(대체 대기)")
+		case m.State == Syncing:
+			reasons = append(reasons, m.NodeID+" 재복제 중")
+		}
+	}
+	return strings.Join(reasons, "; ")
 }
 
 func (s *Service) sortedGroups() []*Group {
@@ -934,6 +1210,43 @@ func decodeGroupCounts(raw string) map[uint32]int {
 func (a Assignment) String() string {
 	return fmt.Sprintf("group=%d scheme=%s code=%s primary=%s replicas=%v members=%v", a.Group, a.Scheme, a.Code, a.Primary,
 		a.Replicas, a.Members)
+}
+
+// migrateNodeZone 은 3-8 전의 nodes 표(zone 열 하나)를 dc·host 로 바꾼다. 옛 zone 은 DC 로 옮긴다 — 노드마다 zone 이
+// 달랐으므로 노드마다 DC 가 하나인 맵이 되고, 다음 하트비트가 실제 DC·호스트로 고친다. nodes 표는 하트비트로 다시
+// 채워지는 캐시라 정확히 옮길 필요는 없지만, 내려간 노드의 마지막 하트비트 시각(대체 판단)을 지키려고 지우지 않는다.
+func migrateNodeZone(db *sql.DB) error {
+	cols, err := columnNames(db, "nodes")
+	if err != nil || !cols["zone"] {
+		return err
+	}
+	for _, col := range []string{"dc", "host"} {
+		if err := addColumnIfMissing(db, "nodes", col, `TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	if _, err := db.Exec(`UPDATE nodes SET dc = zone WHERE dc = ''`); err != nil {
+		return err
+	}
+	_, err = db.Exec(`ALTER TABLE nodes DROP COLUMN zone`)
+	return err
+}
+
+func columnNames(db *sql.DB, table string) (map[string]bool, error) {
+	rows, err := db.Query(`SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		out[name] = true
+	}
+	return out, rows.Err()
 }
 
 // addColumnIfMissing 은 오래된 placement.db 에 열을 더한다(작은 마이그레이션).

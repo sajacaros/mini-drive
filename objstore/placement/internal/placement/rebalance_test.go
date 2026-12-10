@@ -322,16 +322,16 @@ func TestRebalanceOnlyWhenItImproves(t *testing.T) {
 		t.Fatalf("나아지지 않는데 옮겼다 %+v", c.movingGroups())
 	}
 
-	// 덜 쓰인 노드가 있어도 그룹의 다른 구성원과 zone 이 같으면 받지 못한다
-	sameZone := [][2]string{{"dn1", "a"}, {"dn2", "b"}, {"dn3", "c"}, {"dn4", "a"}}
-	c = newRebalanceCluster(t, sameZone, Config{Rebalance: true},
+	// 덜 쓰인 노드가 있어도 받으면 그 DC 가 DC 상한(복제 2)을 넘는 자리는 받지 못한다
+	twoDCs := [][2]string{{"dn1", "a"}, {"dn2", "a"}, {"dn3", "b"}, {"dn4", "a"}}
+	c = newRebalanceCluster(t, twoDCs, Config{Rebalance: true},
 		[]string{"dn1", "dn2", "dn3"}, []string{"dn1", "dn2", "dn3"})
 	// M=6, N=4, ⌈6/4⌉=2, dn1·dn2·dn3 = 2(과적 아님), 세 노드를 다 공유해 겹침 초과분 2.
-	// dn4 는 zone a — dn1 자리만 받을 수 있다(옮기면 공유 2, 초과분 1 로 준다)
+	// dn4 는 DC a — 이미 a 가 둘(dn1·dn2)이라 dn3(b) 자리를 받으면 a 가 셋이 된다. dn1·dn2 자리만 받을 수 있다
 	c.step(time.Minute)
 	moving := c.movingGroups()
-	if len(moving) != 1 || moving[0].Moving.From != "dn1" || moving[0].Moving.To != "dn4" {
-		t.Fatalf("zone 이 다른 자리(dn1 의 자리)만 받을 수 있다 %+v", moving)
+	if len(moving) != 1 || moving[0].Moving.From == "dn3" || moving[0].Moving.To != "dn4" {
+		t.Fatalf("DC 상한을 넘기지 않는 자리(dn1·dn2 의 자리)만 받을 수 있다 %+v", moving)
 	}
 }
 
