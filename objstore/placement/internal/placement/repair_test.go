@@ -7,12 +7,23 @@ import (
 
 func reply(t *testing.T, s *Service, id, zone string, groups map[uint32]int, synced ...uint32) HeartbeatReply {
 	t.Helper()
-	r, err := s.Heartbeat(HeartbeatReport{ID: id, URL: "http://" + id, Zone: zone, FreeBytes: 100, Groups: groups,
+	r, err := s.Heartbeat(HeartbeatReport{ID: id, URL: "http://" + id, DC: zone, FreeBytes: 100, Groups: groups,
 		SyncedGroups: synced})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return r
+}
+
+// passBeating 은 시간을 d 만큼 보내며 5초마다 beatFn 을 부른다. 하트비트 없이 시간만 보내면 노드가 다운으로
+// 보이고, 돌아온 노드는 NodeTimeout 동안 대체 후보가 아니다(withSettle).
+func passBeating(clock *fakeClock, d time.Duration, beatFn func()) {
+	for d > 0 {
+		x := min(d, 5*time.Second)
+		clock.advance(x)
+		beatFn()
+		d -= x
+	}
 }
 
 func memberStates(s *Service, group uint32) map[string]string {
@@ -53,8 +64,7 @@ func TestLostMemberIsReplacedAndResynced(t *testing.T) {
 		t.Fatalf("유예 중에 대체했다 %v", st)
 	}
 
-	clock.advance(time.Minute)
-	heartbeatAllBut("dn3")
+	passBeating(clock, time.Minute, func() { heartbeatAllBut("dn3") })
 	if st := memberStates(s, 1); st["dn4"] != Syncing || st["dn3"] != "" {
 		t.Fatalf("대체되지 않았다 %v", st)
 	}
@@ -82,10 +92,11 @@ func TestReturningNodeDropsGroupOnlyAfterGroupIsWhole(t *testing.T) {
 		beat(t, s, n[0], n[1], nil)
 	}
 	beat(t, s, "dn4", "d", nil)
-	clock.advance(2 * time.Minute)
-	for _, n := range [][2]string{{"dn1", "a"}, {"dn2", "b"}, {"dn4", "d"}} {
-		beat(t, s, n[0], n[1], map[uint32]int{1: 5})
-	}
+	passBeating(clock, 2*time.Minute, func() {
+		for _, n := range [][2]string{{"dn1", "a"}, {"dn2", "b"}, {"dn4", "d"}} {
+			beat(t, s, n[0], n[1], map[uint32]int{1: 5})
+		}
+	})
 	// dn3 가 돌아왔다. 대체 노드(dn4)가 아직 채우는 중이라 dn3 의 사본은 지우지 않는다
 	if r := reply(t, s, "dn3", "c", map[uint32]int{1: 5}); len(r.DropGroups) != 0 {
 		t.Fatalf("그룹이 온전하기 전에 지우라고 했다 %+v", r)

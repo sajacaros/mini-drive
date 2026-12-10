@@ -13,8 +13,8 @@ const TokenHeader = "X-Objstore-Token"
 
 // Handler 는 배치 서비스 HTTP API 다. 호출자는 데이터 노드(하트비트)와 API 서비스(맵·배정)다.
 //
-//	POST /heartbeat   데이터 노드 상태 → {"drop_groups":[...], "sync":[{"group","source", 소거 코드면 "scheme","data_shards","parity_shards","shard","members"}]}
-//	GET  /cluster     클러스터 맵(그룹·구성원·노드)
+//	POST /heartbeat   데이터 노드 상태(id·url·dc·host·용량·그룹별 blob 수·볼륨) → {"drop_groups":[...], "sync":[{"group","source", 소거 코드면 "scheme","data_shards","parity_shards","shard","members"}]}
+//	GET  /cluster     클러스터 맵(그룹·구성원·DC 분포, 노드, 나무 Root → DC → Host → Partition, 쏠림)
 //	POST /assign      ?size= 의 blob 을 쓸 그룹 → {"group","scheme","primary","replicas","members"} +
 //	                  소거 코드면 {"data_shards","parity_shards"}. 없으면 503
 //	POST /suspect     {"urls":[...], "reporter":"dn3"} 데이터 경로가 닿지 못한 노드. 배치 서비스가 /health 를 직접
@@ -50,13 +50,17 @@ func (h *handler) auth(next http.HandlerFunc) http.HandlerFunc {
 }
 
 type heartbeatRequest struct {
-	ID            string         `json:"id"`
-	URL           string         `json:"url"`
+	ID   string `json:"id"`
+	URL  string `json:"url"`
+	DC   string `json:"dc"`
+	Host string `json:"host"`
+	// Zone 은 3-8 전 데이터 노드의 장애 도메인이다. dc 가 없을 때만 DC 로 읽는다(배포 중 섞여 도는 동안)
 	Zone          string         `json:"zone"`
 	CapacityBytes uint64         `json:"capacity_bytes"`
 	FreeBytes     uint64         `json:"free_bytes"`
 	Groups        map[string]int `json:"groups"`
 	SyncedGroups  []uint32       `json:"synced_groups"`
+	Volumes       []VolumeView   `json:"volumes"`
 }
 
 func (h *handler) heartbeat(w http.ResponseWriter, r *http.Request) {
@@ -74,8 +78,12 @@ func (h *handler) heartbeat(w http.ResponseWriter, r *http.Request) {
 		}
 		groups[uint32(g)] = v
 	}
-	reply, err := h.s.Heartbeat(HeartbeatReport{ID: req.ID, URL: req.URL, Zone: req.Zone,
-		CapacityBytes: req.CapacityBytes, FreeBytes: req.FreeBytes, Groups: groups, SyncedGroups: req.SyncedGroups})
+	if req.DC == "" {
+		req.DC = req.Zone
+	}
+	reply, err := h.s.Heartbeat(HeartbeatReport{ID: req.ID, URL: req.URL, DC: req.DC, Host: req.Host,
+		CapacityBytes: req.CapacityBytes, FreeBytes: req.FreeBytes, Groups: groups, SyncedGroups: req.SyncedGroups,
+		Volumes: req.Volumes})
 	if err != nil {
 		h.log.Error("하트비트 처리 실패", "node", req.ID, "err", err)
 		writeError(w, http.StatusInternalServerError, err.Error())

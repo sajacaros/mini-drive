@@ -25,12 +25,12 @@ func open(t *testing.T, dir string, clock *fakeClock, cfg Config) *Service {
 
 func beat(t *testing.T, s *Service, id, zone string, groups map[uint32]int) {
 	t.Helper()
-	if _, err := s.Heartbeat(HeartbeatReport{ID: id, URL: "http://" + id, Zone: zone, FreeBytes: 100, Groups: groups}); err != nil {
+	if _, err := s.Heartbeat(HeartbeatReport{ID: id, URL: "http://" + id, DC: zone, FreeBytes: 100, Groups: groups}); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func TestCreatesGroupsAcrossZonesWithRotatingPrimaries(t *testing.T) {
+func TestCreatesGroupsAcrossDCsWithRotatingPrimaries(t *testing.T) {
 	clock := &fakeClock{now: time.Unix(1_000_000, 0)}
 	s := open(t, t.TempDir(), clock, Config{StartupGrace: 10 * time.Second})
 	for _, n := range [][2]string{{"dn1", "a"}, {"dn2", "b"}, {"dn3", "c"}} {
@@ -127,7 +127,7 @@ func TestAdoptsGroupReportedByExistingNode(t *testing.T) {
 	}
 }
 
-func TestZonesFallbackAndPersistence(t *testing.T) {
+func TestTwoDCGroupAndPersistence(t *testing.T) {
 	dir := t.TempDir()
 	clock := &fakeClock{now: time.Unix(1_000_000, 0)}
 	s := open(t, dir, clock, Config{DesiredGroups: 1})
@@ -135,7 +135,7 @@ func TestZonesFallbackAndPersistence(t *testing.T) {
 	beat(t, s, "dn2", "a", nil)
 	beat(t, s, "dn3", "b", nil)
 	if g := s.Map().Groups; len(g) != 1 || len(g[0].Members) != 3 {
-		t.Fatalf("zone 이 모자라도 노드가 있으면 그룹을 만든다 %+v", g)
+		t.Fatalf("DC 둘이어도 복제 그룹(2+1, DC 상한 2)을 만든다 %+v", g)
 	}
 	s.Close()
 	s2 := open(t, dir, clock, Config{DesiredGroups: 1})
