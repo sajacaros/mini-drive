@@ -57,6 +57,7 @@ func TestCorruptSmallBlobAnsweredBeforeAnyByte(t *testing.T) {
 }
 
 // 큰 blob(검증 상한 초과)은 흘려보내고, 전체를 읽으면 끝에서 손상을 알아 응답을 끊는다. 다음 요청부터는 손상 표시로 거절.
+// 새 blob 은 상한을 넘을 수 없으므로(spec 4.4절) 스트라이프 전에 쓰인 blob 처럼 저장 엔진에 바로 넣는다.
 func TestCorruptLargeBlobCutAndMarked(t *testing.T) {
 	st, _, err := store.Open(t.TempDir(), store.Options{VerifyMax: 64 << 10})
 	if err != nil {
@@ -64,15 +65,17 @@ func TestCorruptLargeBlobCutAndMarked(t *testing.T) {
 	}
 	n := nodeWith(t, st)
 	data := payload(256 << 10)
-	res := do(t, "PUT", n.srv.URL+"/blobs", data, nil)
-	var pr putResponse
-	json.NewDecoder(res.Body).Decode(&pr)
+	info, err := st.Put(1, bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr := putResponse{BlobID: info.ID.String()}
 	flipAt(t, st, pr.BlobID, 100)
 
 	if _, status := readBlob(t, n, pr.BlobID); status != -1 && status != 200 {
 		t.Fatalf("상태 %d", status)
 	}
-	res = do(t, "GET", n.srv.URL+"/blobs/"+pr.BlobID, nil, nil)
+	res := do(t, "GET", n.srv.URL+"/blobs/"+pr.BlobID, nil, nil)
 	if res.StatusCode != http.StatusInternalServerError || res.Header.Get(CorruptHeader) != "1" {
 		t.Fatalf("끊은 뒤에도 손상 표시가 없다: %d", res.StatusCode)
 	}

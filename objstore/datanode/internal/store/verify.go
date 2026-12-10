@@ -52,6 +52,9 @@ func (s *Store) markCorrupt(id BlobID, group uint32, volume uint32, needleStart 
 	return true, nil
 }
 
+// VerifyMax 는 내주기 전 통째 검증을 하는 blob 크기 상한이다. 서버는 이보다 큰 새 blob 을 받지 않는다(spec 4.4절).
+func (s *Store) VerifyMax() int64 { return s.opts.VerifyMax }
+
 // Verifiable 은 내주기 전에 통째로 검증할 만큼 작은 blob 인지다.
 func (b *Blob) Verifiable() bool { return b.Size <= b.store.opts.VerifyMax }
 
