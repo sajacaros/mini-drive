@@ -60,7 +60,8 @@ x-datanode-env: &datanode-env
   DATANODE_PLACEMENT_URL: http://objstore-placement:8081
   # 쓰레기 비율이 기준 이상인 봉인 볼륨을 주기적으로 압축한다(spec/objstore-design.md 9.2절)
   DATANODE_VOLUME_MAX: ${DATANODE_VOLUME_MAX:-1073741824}   # 볼륨 봉인 크기(바이트)
-  # 동시 쓰기 볼륨 수(spec 3-5절). 비우면 max(1, ⌈log2 코어 수⌉) — 16코어 4, 28코어 5
+  # 동시 쓰기 볼륨 수(spec 3-5절). 비우면 코어 2개까지는 코어 수, 그 위는 ⌈log2 코어 수⌉(1→1, 2→2, 4→2, 8→3).
+  # GOMAXPROCS 는 컨테이너 CPU 제한을 따른다 — 데이터 노드에 cpus 2 를 주므로 2개
   DATANODE_WRITE_VOLUMES: ${DATANODE_WRITE_VOLUMES:-}
   DATANODE_COMPACT_INTERVAL: ${DATANODE_COMPACT_INTERVAL:-1h}
   DATANODE_COMPACT_MIN_GARBAGE: ${DATANODE_COMPACT_MIN_GARBAGE:-0.5}
@@ -84,7 +85,7 @@ x-datanode: &datanode
   deploy:
     resources:
       limits:
-        cpus: "1.0"
+        cpus: "2.0" # 쓰기 볼륨 2개(spec 11.1) — 제한은 상한이지 예약이 아니다(14 × 2 = 서버 28코어)
         memory: 512M
   networks:
     - minidrive

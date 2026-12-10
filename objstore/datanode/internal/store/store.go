@@ -39,7 +39,7 @@ type Options struct {
 	MaxBlob int64
 	// MemSpool 이하 크기의 본문은 임시 파일 대신 메모리에 받는다. 기본 8 MiB.
 	MemSpool int64
-	// WriteVolumes 는 동시에 열어 두는 쓰기 볼륨 수(spec 3-5절). 기본 max(1, ⌈log2 GOMAXPROCS⌉).
+	// WriteVolumes 는 동시에 열어 두는 쓰기 볼륨 수(spec 3-5절). 기본: GOMAXPROCS ≤ 2 면 그 수, 아니면 ⌈log2 GOMAXPROCS⌉.
 	WriteVolumes int
 	// SealSlack 보다 남은 공간이 적은 쓰기 볼륨은 "거의 찼다" — 다른 needle 에 자리가 필요할 때 봉인한다.
 	// 그 전까지는 들어가는 작은 needle 로 채운다. 기본 16 MiB(Mini Drive 파트 8 MiB 의 두 배), VolumeMax/4 이하.

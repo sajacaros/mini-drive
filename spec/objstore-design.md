@@ -93,7 +93,7 @@ RustFS 에서 겪은 함정은 우리 쪽에서 재현하지 않는다.
 ### 3.1 볼륨 파일 — 작은 객체를 큰 파일 끝에 이어 붙인다
 
 - `volumes/{volume_id:08d}.dat`. 쓰기 가능한 볼륨은 한 번에 하나(교재의 "읽기·쓰기 파일"). 크기가 `VOLUME_MAX`(기본 1 GiB)를 넘으면 **봉인**(읽기 전용)하고 새 볼륨을 연다.
-  → **3-5 에서 쓰기 볼륨 N개**(기본 ⌈log2 코어 수⌉)로 바꿨다. 고르기·봉인 규칙은 11.2절.
+  → **3-5 에서 쓰기 볼륨 N개**(기본: 코어 2개까지는 코어 수, 그 위는 ⌈log2 코어 수⌉ — 데이터 노드에 cpus 2 → 2개)로 바꿨다. 고르기·봉인 규칙은 11.2절.
 - 한 blob 의 디스크 형식(needle):
 
   ```
@@ -581,7 +581,7 @@ dn7 을 멈추고 `rebuild-index` → `shards: 9` 로 8+4 조각 9개를 그대�
 
 | 항목 | 결정 | 이유 |
 |---|---|---|
-| N | 기본 `max(1, ⌈log2 GOMAXPROCS⌉)`(이 머신 16코어 → 4, 서버 28코어 → 5). `DATANODE_WRITE_VOLUMES` 로 덮어씀. compose 는 빈 값을 넘겨 기본값 | 사용자 결정 — 디스크 하나에 fsync 를 코어 수만큼 걸어도 빨라지지 않고, 열린 볼륨마다 끝이 덜 찬 채 남는다 |
+| N | 기본: GOMAXPROCS ≤ 2 면 그 수, 아니면 `⌈log2 GOMAXPROCS⌉` (1→1, 2→2, 4→2, 8→3, 16→4). GOMAXPROCS 는 컨테이너 CPU 제한을 따르므로(Go 1.25+) **N 은 compose 의 `cpus` 로 정한다** — 데이터 노드마다 `cpus: "2.0"` → N = 2. `DATANODE_WRITE_VOLUMES` 는 측정·비상용 덮어쓰기 | 사용자 결정 — 디스크 하나에 fsync 를 코어 수만큼 걸어도 빨라지지 않고, 열린 볼륨마다 끝이 덜 찬 채 남는다. 처음 정한 `max(1, ⌈log2⌉)` 은 2코어에서 1이 되고, 서버의 `cpus: 1.0` 제한 때문에 실제로는 1개로 돌았다(측정은 제한 없는 로컬 16코어 = 4개) → 2코어까지는 코어 수로 바꾸고 CPU 할당을 2로 올렸다 |
 | 잠금 | 볼륨마다 "잡힘(busy)" 표시 하나(풀 잠금 아래). 잡은 쓰기 하나만 그 파일에 이어 붙이고 fsync 한다 | 교재의 "코어마다 전용 읽기·쓰기 파일" |
 | 매핑 커밋 | `dbw` 뮤텍스로 직렬(SQLite 단일 작성자). 모든 data.db 쓰기(Delete·스크러버·압축·봉인)도 같은 잠금 | SQLite 의 바쁨 대기(busy_timeout)는 점점 길게 자며 재시도해 넘겨주기가 느리다 |
 | 볼륨 번호 | 풀이 단조 증가 번호를 준다(기동 시 data.db 와 디스크 파일의 최대 + 1) | 쓰기 볼륨이 여럿이면 "최대 + 1" 이 압축으로 지운 번호를 다시 줄 수 있다 — 그 번호의 옛 파일을 아직 읽는 요청과 겹친다 |
@@ -651,6 +651,6 @@ dn7 을 멈추고 `rebuild-index` → `shards: 9` 로 8+4 조각 9개를 그대�
 |---|---|
 | 「여러 작은 객체를 큰 파일 하나에」 — 읽기·쓰기 파일에 이어 붙이고 가득 차면 읽기 전용으로 | `datanode/internal/store/store.go`: `put`, `appendNeedle`, `commitPut`; 봉인 `writers.go`: `releaseVolume`, `sealLocked` |
 | 같은 문제: 쓰기가 직렬이라 코어가 많아도 막힌다 → 코어마다 전용 읽기·쓰기 파일 | `writers.go`: `writePool`, `acquireVolume`(볼륨 고르기·FIFO), `defaultWriteVolumes`(코어 수의 로그); 측정 `store/measure_test.go`: `TestMeasureWriteVolumes`(11.3) |
-| 토론거리 3(노트) — 쓰기 파일을 몇 개로? 직렬 병목은 어디로 가나 | N = ⌈log2 코어⌉, 남는 직렬은 매핑 커밋(`commitPut` 의 `dbw`) — 11.3 해석·그룹 커밋 제안 |
+| 토론거리 3(노트) — 쓰기 파일을 몇 개로? 직렬 병목은 어디로 가나 | N = 코어 2개까지는 코어 수, 그 위는 ⌈log2 코어⌉(CPU 할당으로 조절), 남는 직렬은 매핑 커밋(`commitPut` 의 `dbw`) — 11.3 해석·그룹 커밋 제안 |
 | object_mapping 을 잃으면 볼륨을 읽어 다시 만든다 | `store/needle.go`: `encodeHeader`·`decodeHeader`(v3 조각 정보); `store/rebuild.go`: `RebuildIndex`, `scanVolume` |
 | 압축 — 살아 있는 객체를 새 파일로 복사 | `store/compact.go`: `moveBatch`(needle 통째 복사, 쓰기 풀에서 볼륨을 잡는다) |

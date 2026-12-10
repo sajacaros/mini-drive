@@ -87,7 +87,7 @@ func serve(log *slog.Logger, dir string) error {
 		}
 		opts.VolumeMax = n
 	}
-	// 동시 쓰기 볼륨 수(spec 3-5절). 비우면 max(1, ⌈log2 GOMAXPROCS⌉).
+	// 동시 쓰기 볼륨 수(spec 3-5절). 비우면 GOMAXPROCS ≤ 2 는 그 수, 아니면 ⌈log2 GOMAXPROCS⌉.
 	if v := os.Getenv("DATANODE_WRITE_VOLUMES"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 {

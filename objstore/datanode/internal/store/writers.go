@@ -13,7 +13,7 @@ import (
 // 쓰기 볼륨 N개(spec/objstore-design.md 3-5절).
 //
 // 교재 「여러 작은 객체를 큰 파일 하나에」는 읽기·쓰기 파일이 하나면 쓰기가 직렬이 되어 코어가 많을수록 막힌다고 하고
-// "코어마다 전용 읽기·쓰기 파일"을 답으로 든다. 우리는 코어 수가 아니라 그 로그만큼(기본 ⌈log2 GOMAXPROCS⌉) 쓰기
+// "코어마다 전용 읽기·쓰기 파일"을 답으로 든다. 우리는 코어 수가 아니라 그 로그만큼(기본: 코어 2개까지는 코어 수, 그 위는 ⌈log2 GOMAXPROCS⌉) 쓰기
 // 볼륨을 열어 둔다 — 디스크 하나에 fsync 를 동시에 너무 많이 걸어도 빨라지지 않고, 열린 볼륨마다 끝이 덜 찬 채로
 // 남기 때문이다.
 //
@@ -47,10 +47,11 @@ type writePool struct {
 
 type waiter struct{ n int64 }
 
-// defaultWriteVolumes 는 코어 수의 로그다: max(1, ⌈log2 procs⌉). 16코어 → 4, 28코어 → 5.
+// defaultWriteVolumes 는 코어 2개까지는 코어 수, 그 위로는 코어 수의 로그다(사용자 규칙):
+// 1 → 1, 2 → 2, 4 → 2, 8 → 3, 16 → 4, 28 → 5. 즉 procs ≤ 2 면 max(1, procs), 아니면 ⌈log2 procs⌉.
 func defaultWriteVolumes(procs int) int {
-	if procs <= 1 {
-		return 1
+	if procs <= 2 {
+		return max(1, procs)
 	}
 	return bits.Len(uint(procs - 1)) // ⌈log2 procs⌉
 }

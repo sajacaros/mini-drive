@@ -15,7 +15,7 @@ import (
 // 3-5: 쓰기 볼륨 N개 — 볼륨 고르기·봉인·재기동.
 
 func TestDefaultWriteVolumesIsLogOfCores(t *testing.T) {
-	for procs, want := range map[int]int{0: 1, 1: 1, 2: 1, 3: 2, 4: 2, 5: 3, 8: 3, 9: 4, 16: 4, 28: 5, 32: 5, 64: 6} {
+	for procs, want := range map[int]int{0: 1, 1: 1, 2: 2, 3: 2, 4: 2, 5: 3, 8: 3, 9: 4, 16: 4, 28: 5, 32: 5, 64: 6} {
 		if got := defaultWriteVolumes(procs); got != want {
 			t.Errorf("procs %d: %d, 기대 %d", procs, got, want)
 		}
