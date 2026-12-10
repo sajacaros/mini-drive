@@ -13,9 +13,10 @@ const TokenHeader = "X-Objstore-Token"
 
 // Handler 는 배치 서비스 HTTP API 다. 호출자는 데이터 노드(하트비트)와 API 서비스(맵·배정)다.
 //
-//	POST /heartbeat   데이터 노드 상태 → {"drop_groups":[...], "sync":[{"group","source"}]}
+//	POST /heartbeat   데이터 노드 상태 → {"drop_groups":[...], "sync":[{"group","source", 소거 코드면 "scheme","data_shards","parity_shards","shard","members"}]}
 //	GET  /cluster     클러스터 맵(그룹·구성원·노드)
-//	POST /assign      ?size= 의 blob 을 쓸 그룹 → {"group","scheme","primary","replicas","members"}. 없으면 503
+//	POST /assign      ?size= 의 blob 을 쓸 그룹 → {"group","scheme","primary","replicas","members"} +
+//	                  소거 코드면 {"data_shards","parity_shards"}. 없으면 503
 //	POST /suspect     {"urls":[...]} 데이터 경로가 닿지 못한 노드 — 다음 하트비트까지 쓰기 배정에서 뺀다
 //	GET  /health      인증 없음
 func Handler(s *Service, token string, log *slog.Logger) http.Handler {
@@ -94,8 +95,12 @@ func (h *handler) assign(w http.ResponseWriter, r *http.Request) {
 	if a.Replicas == nil {
 		a.Replicas = []string{}
 	}
-	writeJSON(w, map[string]any{"group": a.Group, "scheme": a.Scheme, "primary": a.Primary, "replicas": a.Replicas,
-		"members": a.Members})
+	body := map[string]any{"group": a.Group, "scheme": a.Scheme, "primary": a.Primary, "replicas": a.Replicas,
+		"members": a.Members}
+	if a.Scheme == SchemeEC {
+		body["data_shards"], body["parity_shards"] = a.Code.K, a.Code.M
+	}
+	writeJSON(w, body)
 }
 
 func (h *handler) suspect(w http.ResponseWriter, r *http.Request) {

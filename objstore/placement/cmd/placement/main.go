@@ -13,8 +13,10 @@
 //	PLACEMENT_NODE_TIMEOUT    하트비트가 이만큼 없으면 다운, 기본 15s
 //	PLACEMENT_STARTUP_GRACE   기동 후 이 시간 동안은 새 그룹을 만들지 않는다, 기본 20s
 //	PLACEMENT_REPLACE_AFTER   이만큼 다운인 구성원은 대체하고 재복제한다, 기본 5m
-//	PLACEMENT_EC_GROUPS       유지할 소거 코드(4+2) 그룹 수, 기본 0
+//	PLACEMENT_EC_PROFILES     유지할 소거 코드 그룹, "부호:그룹 수" 쉼표 구분(예: 4+2:1,8+4:1). 기본 없음(끔)
+//	PLACEMENT_EC_GROUPS       (옛 설정) PLACEMENT_EC_PROFILES 가 비어 있을 때만 "4+2:N" 으로 읽는다
 //	PLACEMENT_EC_MIN_SIZE     이 크기 이상의 blob 은 소거 코드 그룹에 쓴다, 기본 1048576
+//	PLACEMENT_EC_WIDE_MIN_SIZE 이 크기 이상의 blob 은 가장 넓은 부호(8+4)부터 고른다, 기본 4194304
 package main
 
 import (
@@ -83,11 +85,23 @@ func serve(log *slog.Logger) error {
 	if cfg.ReplaceAfter, err = time.ParseDuration(env("PLACEMENT_REPLACE_AFTER", "5m")); err != nil {
 		return fmt.Errorf("PLACEMENT_REPLACE_AFTER: %w", err)
 	}
-	if cfg.ECGroups, err = strconv.Atoi(env("PLACEMENT_EC_GROUPS", "0")); err != nil {
-		return fmt.Errorf("PLACEMENT_EC_GROUPS: %w", err)
+	profiles := os.Getenv("PLACEMENT_EC_PROFILES")
+	if legacy := os.Getenv("PLACEMENT_EC_GROUPS"); profiles == "" && legacy != "" {
+		// 3-3 의 설정. 그때 부호는 4+2 하나뿐이었다
+		if _, err := strconv.Atoi(legacy); err != nil {
+			return fmt.Errorf("PLACEMENT_EC_GROUPS: %w", err)
+		}
+		profiles = "4+2:" + legacy
+		log.Warn("PLACEMENT_EC_GROUPS 는 옛 설정이다 — PLACEMENT_EC_PROFILES 로 바꿔라", "as", profiles)
+	}
+	if cfg.ECProfiles, err = placement.ParseECProfiles(profiles); err != nil {
+		return fmt.Errorf("PLACEMENT_EC_PROFILES: %w", err)
 	}
 	if cfg.ECMinSize, err = strconv.ParseInt(env("PLACEMENT_EC_MIN_SIZE", "1048576"), 10, 64); err != nil {
 		return fmt.Errorf("PLACEMENT_EC_MIN_SIZE: %w", err)
+	}
+	if cfg.ECWideMinSize, err = strconv.ParseInt(env("PLACEMENT_EC_WIDE_MIN_SIZE", "4194304"), 10, 64); err != nil {
+		return fmt.Errorf("PLACEMENT_EC_WIDE_MIN_SIZE: %w", err)
 	}
 	dir := env("PLACEMENT_DATA_DIR", "/data")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -119,7 +133,8 @@ func serve(log *slog.Logger) error {
 	}()
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
-	log.Info("placement 기동", "addr", srv.Addr, "replicas", cfg.Replicas, "groups", cfg.DesiredGroups)
+	log.Info("placement 기동", "addr", srv.Addr, "replicas", cfg.Replicas, "groups", cfg.DesiredGroups,
+		"ec_profiles", profiles, "ec_min_size", cfg.ECMinSize, "ec_wide_min_size", cfg.ECWideMinSize)
 	select {
 	case err := <-errc:
 		return err
