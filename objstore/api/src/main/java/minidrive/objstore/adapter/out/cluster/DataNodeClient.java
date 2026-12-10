@@ -26,6 +26,8 @@ class DataNodeClient {
     static final String UNAVAILABLE_HEADER = "X-Objstore-Shards-Unavailable";
     /** 코디네이터가 조각을 모으며 닿지 못한 노드 주소(쉼표 구분). 복원해 200 을 줄 때도 온다(spec 8.2절). */
     static final String UNREACHABLE_HEADER = "X-Objstore-Unreachable";
+    /** 노드가 자기 사본(조각)이 손상됐다고 답할 때(500) 붙는다. 읽기 전에 CRC 를 맞춰 보고 바이트 없이 답한다(spec 3.5절). */
+    static final String CORRUPT_HEADER = "X-Objstore-Corrupt";
 
     private final RestClient client;
 
@@ -117,8 +119,11 @@ class DataNodeClient {
                     .exchange((request, response) -> {
                         int status = response.getStatusCode().value();
                         if (status != 200 && status != 206) {
+                            boolean corrupt = response.getHeaders().containsHeader(CORRUPT_HEADER);
                             response.close();
-                            throw new NodeUnavailableException(node + ": blob " + segment.blobId() + " 읽기 " + status, status);
+                            String message = node + ": blob " + segment.blobId() + " 읽기 " + status;
+                            throw corrupt ? NodeUnavailableException.corrupt(message + " (사본 손상)", status)
+                                    : new NodeUnavailableException(message, status);
                         }
                         String unreachable = response.getHeaders().getFirst(UNREACHABLE_HEADER);
                         List<String> urls = unreachable == null ? List.of() : Arrays.stream(unreachable.split(","))

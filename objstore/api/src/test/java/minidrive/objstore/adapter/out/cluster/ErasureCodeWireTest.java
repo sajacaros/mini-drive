@@ -103,4 +103,23 @@ class ErasureCodeWireTest {
         }
         server.verify();
     }
+
+    @Test
+    void 데이터_노드의_손상_답을_손상으로_읽는다() {
+        RestClient.Builder builder = RestClient.builder();
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+        UUID id = UUID.randomUUID();
+        server.expect(requestTo("http://dn1/blobs/" + id)).andRespond(withStatus(HttpStatus.INTERNAL_SERVER_ERROR)
+                .header(DataNodeClient.CORRUPT_HEADER, "1").contentType(MediaType.APPLICATION_JSON)
+                .body("{\"error\":\"손상된 blob 이다\",\"code\":\"corrupt\"}"));
+        server.expect(requestTo("http://dn2/blobs/" + id)).andRespond(withStatus(HttpStatus.INTERNAL_SERVER_ERROR));
+        DataNodeClient nodes = new DataNodeClient(builder.build());
+        Segment segment = Segment.wholeBlob(new BlobId(1, id), 3);
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> nodes.open("http://dn1", segment, Optional.empty()))
+                .isInstanceOfSatisfying(NodeUnavailableException.class, e -> assertThat(e.corrupt()).isTrue());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> nodes.open("http://dn2", segment, Optional.empty()))
+                .isInstanceOfSatisfying(NodeUnavailableException.class, e -> assertThat(e.corrupt()).isFalse());
+        server.verify();
+    }
 }
