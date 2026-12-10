@@ -3,8 +3,10 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -158,5 +160,58 @@ func TestCoordinatorDoesNotReportNodeThatAnswers(t *testing.T) {
 	reporter.Wait()
 	if got := p.reported(); len(got) != 0 {
 		t.Fatalf("살아 있는 노드를 알렸다 %v", got)
+	}
+}
+
+// refusingTransport 는 dead 주소로 가는 연결을 바로 거절하고(멈춘 노드) 그 횟수를 센다.
+type refusingTransport struct {
+	mu    sync.Mutex
+	dead  map[string]bool
+	dials map[string]int
+}
+
+func (t *refusingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	base := "http://" + r.URL.Host
+	t.mu.Lock()
+	dead := t.dead[base]
+	if dead {
+		t.dials[base]++
+	}
+	t.mu.Unlock()
+	if dead {
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("연결 거절(멈춘 노드 흉내)")}
+	}
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+// 한 요청 안에서 닿지 못한 조각 노드는 다음 조각을 읽을 때 다시 시도하지 않는다(힌트로 넘긴다).
+// E2E 에서 찾음: 8+4 에서 조각 넷(0~3)을 잃자 첫 요청이 42초 — 조각마다 같은 죽은 노드들에 연결 제한 2초씩.
+func TestCoordinatorRemembersUnreachableShardsWithinOneRequest(t *testing.T) {
+	nodes := startNodes(t, 12)
+	data := payload(8<<20 + 5)
+	res := do(t, "PUT", nodes[0].srv.URL+"/blobs?group=11", data,
+		map[string]string{ShardsHeader: shardsHeader(nodes), CodeHeader: "8+4"})
+	var pr putResponse
+	json.NewDecoder(res.Body).Decode(&pr)
+
+	rt := &refusingTransport{dead: map[string]bool{}, dials: map[string]int{}}
+	for _, n := range nodes[:4] {
+		rt.dead[n.srv.URL] = true
+	}
+	// 코디네이터 = 조각 11 의 주인. 같은 저장소를 쓰는 두 번째 핸들러로 전송만 바꾼다
+	coord := httptest.NewServer(New(nodes[11].store, "secret", slog.New(slog.DiscardHandler),
+		func(s *Server) { s.ec.client = &http.Client{Transport: rt} }))
+	defer coord.Close()
+	via := node{srv: coord, store: nodes[11].store}
+	all := append([]node{}, nodes...)
+	all[11] = via
+	got, status := ecGetCode(t, via, all, "8+4", pr.BlobID, "")
+	if status != 200 || !bytes.Equal(got, data) {
+		t.Fatalf("복원 읽기 %d", status)
+	}
+	for _, n := range nodes[:4] {
+		if c := rt.dials[n.srv.URL]; c != 1 {
+			t.Fatalf("%s 에 %d 번 연결을 시도했다(한 번이어야 한다) %v", n.srv.URL, c, rt.dials)
+		}
 	}
 }

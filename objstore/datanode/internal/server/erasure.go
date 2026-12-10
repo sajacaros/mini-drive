@@ -221,6 +221,9 @@ func (s *Server) getErasure(w http.ResponseWriter, r *http.Request, b *store.Blo
 				continue
 			}
 			rc, err := ecio.ReadShard(r.Context(), codec, fetch, hints, i, a-lo, z-lo)
+			// 이번 요청에서 닿지 못한 조각은 다음 조각을 읽을 때 힌트로 넘긴다 — 같은 노드에 조각마다 연결 제한(2초)을
+			// 다시 기다리지 않게(E2E: 8+4 에서 조각 넷을 잃자 첫 요청이 42초). 요청 하나 안에서만 기억한다
+			unreachable.addShardsTo(hints)
 			if err != nil {
 				for _, opened := range readers {
 					opened.Close()
@@ -257,19 +260,30 @@ func (s *Server) getErasure(w http.ResponseWriter, r *http.Request, b *store.Blo
 
 // unreachableSet 은 한 요청에서 닿지 못한 노드 주소다. 복원의 힌트 조각은 한꺼번에 열리므로 잠근다.
 type unreachableSet struct {
-	mu   sync.Mutex
-	urls []string
+	mu     sync.Mutex
+	urls   []string
+	shards []int
 }
 
-func (u *unreachableSet) add(url string) {
+func (u *unreachableSet) add(url string, shard int) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	u.shards = append(u.shards, shard)
 	for _, have := range u.urls {
 		if have == url {
 			return
 		}
 	}
 	u.urls = append(u.urls, url)
+}
+
+// addShardsTo 는 닿지 못한 조각 번호를 힌트에 더한다.
+func (u *unreachableSet) addShardsTo(h ecio.Hints) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	for _, i := range u.shards {
+		h[i] = true
+	}
 }
 
 func (u *unreachableSet) setHeader(h http.Header) {
@@ -286,7 +300,7 @@ func (s *Server) reportingFetcher(f ecio.Fetcher, set *unreachableSet) ecio.Fetc
 	return func(ctx context.Context, shard int, start, end int64) (io.ReadCloser, error) {
 		rc, err := f(ctx, shard, start, end)
 		if url, ok := ecio.UnreachableURL(err); ok {
-			set.add(url)
+			set.add(url, shard)
 			s.suspect.Report(url, fmt.Sprintf("조각 %d 읽기", shard))
 		}
 		return rc, err
