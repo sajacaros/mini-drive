@@ -15,7 +15,9 @@
 //	DATANODE_SCRUB_RATE_MB         스크럽 읽기 속도 상한(MiB/s, 기본 50)
 //	DATANODE_PLACEMENT_URL         배치 서비스 주소. 비면 하트비트를 보내지 않는다(단일 노드)
 //	                               닿지 못한 다른 노드도 여기 /suspect 로 알린다(spec 8.2절, 같은 대상은 5초에 한 번)
-//	DATANODE_ID / DATANODE_ZONE    배치 서비스에 알리는 노드 id(재기동해도 같아야 한다)·장애 도메인
+//	DATANODE_ID                    배치 서비스에 알리는 노드 id(재기동해도 같아야 한다)
+//	DATANODE_DC / DATANODE_HOST    가상 클러스터 맵의 위치(spec 6.5절). DC 기본 default(옛 DATANODE_ZONE 이 있으면 그것),
+//	                               HOST 기본 노드 id
 //	DATANODE_PUBLIC_URL            다른 노드·API 가 이 노드에 닿는 주소
 //	DATANODE_TOKEN       클러스터 공유 토큰(API·다른 노드·배치 서비스). 비어 있으면 기동하지 않는다
 //	                     (DATANODE_INSECURE_NO_TOKEN=1 이면 인증 없이 기동 — 로컬 실험용)
@@ -247,7 +249,7 @@ func startHeartbeat(ctx context.Context, log *slog.Logger, st *store.Store, dir,
 		return nil
 	}
 	identity := cluster.Identity{ID: os.Getenv("DATANODE_ID"), URL: os.Getenv("DATANODE_PUBLIC_URL"),
-		Zone: env("DATANODE_ZONE", "default")}
+		DC: env("DATANODE_DC", env("DATANODE_ZONE", "default")), Host: env("DATANODE_HOST", os.Getenv("DATANODE_ID"))}
 	if identity.ID == "" || identity.URL == "" {
 		return errors.New("배치 서비스를 쓰려면 DATANODE_ID·DATANODE_PUBLIC_URL 이 필요하다")
 	}
@@ -259,6 +261,6 @@ func startHeartbeat(ctx context.Context, log *slog.Logger, st *store.Store, dir,
 	syncer.SetSuspectReporter(suspects)
 	reporter := cluster.NewReporter(identity, placement, token, dir, st, log, syncer)
 	go reporter.Run(ctx, interval)
-	log.Info("하트비트 시작", "placement", placement, "id", identity.ID, "zone", identity.Zone)
+	log.Info("하트비트 시작", "placement", placement, "id", identity.ID, "dc", identity.DC, "host", identity.Host)
 	return nil
 }

@@ -73,6 +73,36 @@ func (s *Store) Stats() (Stats, error) {
 	return st, err
 }
 
+// VolumeInfo 는 볼륨 파일 하나다. 하트비트로 배치 서비스의 클러스터 맵(교재 그림 9 의 Partition)에 싣는다.
+type VolumeInfo struct {
+	ID     uint32 `json:"id"`
+	Bytes  int64  `json:"bytes"`  // 매핑에 커밋된 끝(파일 크기)
+	Blobs  int    `json:"blobs"`  // 살아 있는 blob 수
+	Sealed bool   `json:"sealed"` // 거짓이면 쓰기 볼륨
+}
+
+// Volumes 는 볼륨 파일들을 번호 순으로 돌려준다.
+func (s *Store) Volumes() ([]VolumeInfo, error) {
+	rows, err := s.db.Query(`SELECT v.volume_id, v.size, v.sealed,
+			(SELECT COUNT(*) FROM blobs b WHERE b.volume_id = v.volume_id AND b.deleted_at IS NULL)
+		FROM volumes v ORDER BY v.volume_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []VolumeInfo{}
+	for rows.Next() {
+		var v VolumeInfo
+		var sealed int
+		if err := rows.Scan(&v.ID, &v.Bytes, &sealed, &v.Blobs); err != nil {
+			return nil, err
+		}
+		v.Sealed = sealed != 0
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
 // GroupCounts 는 그룹별 살아 있는 blob 수다. 하트비트로 배치 서비스에 알린다.
 func (s *Store) GroupCounts() (map[uint32]int, error) {
 	rows, err := s.db.Query(`SELECT group_id, COUNT(*) FROM blobs WHERE deleted_at IS NULL GROUP BY group_id`)

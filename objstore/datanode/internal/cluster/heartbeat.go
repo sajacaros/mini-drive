@@ -16,21 +16,26 @@ import (
 )
 
 // Identity 는 배치 서비스에 알리는 이 노드의 정체다.
+// DC·Host 는 가상 클러스터 맵(교재 그림 9: Root → DC → Host → Partition)의 위치다. 배치 서비스는 한 그룹의 구성원을
+// 서로 다른 호스트에, 한 DC 에 DC 상한 넘게 두지 않는다(spec 6.5절).
 type Identity struct {
 	ID   string // 재기동해도 같아야 한다(DATANODE_ID)
 	URL  string // 다른 노드·API 가 이 노드에 닿는 주소
-	Zone string // 장애 도메인. 한 그룹의 구성원은 서로 다른 zone 에 둔다
+	DC   string // 데이터 센터(DATANODE_DC)
+	Host string // 호스트(DATANODE_HOST, 기본은 노드 id — 컨테이너 하나 = 노드 하나 = 호스트 하나)
 }
 
 // Heartbeat 는 배치 서비스에 보내는 상태 보고다.
 type Heartbeat struct {
-	ID            string         `json:"id"`
-	URL           string         `json:"url"`
-	Zone          string         `json:"zone"`
-	CapacityBytes uint64         `json:"capacity_bytes"`
-	FreeBytes     uint64         `json:"free_bytes"`
-	Groups        map[string]int `json:"groups"`        // 그룹 id → 살아 있는 blob 수
-	SyncedGroups  []uint32       `json:"synced_groups"` // 재복제를 다 마친 그룹
+	ID            string             `json:"id"`
+	URL           string             `json:"url"`
+	DC            string             `json:"dc"`
+	Host          string             `json:"host"`
+	CapacityBytes uint64             `json:"capacity_bytes"`
+	FreeBytes     uint64             `json:"free_bytes"`
+	Groups        map[string]int     `json:"groups"`        // 그룹 id → 살아 있는 blob 수
+	SyncedGroups  []uint32           `json:"synced_groups"` // 재복제를 다 마친 그룹
+	Volumes       []store.VolumeInfo `json:"volumes"`       // 볼륨 파일들(맵에 보여 주기만 한다 — 배치는 이 층을 보지 않는다)
 }
 
 // HeartbeatReply 는 배치 서비스의 지시다. DropGroups 는 이 노드가 더는 구성원이 아닌 그룹, Sync 는 채울 그룹.
@@ -112,16 +117,21 @@ func (r *Reporter) snapshot() (Heartbeat, error) {
 	for g, n := range counts {
 		groups[strconv.FormatUint(uint64(g), 10)] = n
 	}
+	volumes, err := r.store.Volumes()
+	if err != nil {
+		return Heartbeat{}, err
+	}
 	var fs syscall.Statfs_t
 	if err := syscall.Statfs(r.dataDir, &fs); err != nil {
 		return Heartbeat{}, err
 	}
 	hb := Heartbeat{
-		ID: r.identity.ID, URL: r.identity.URL, Zone: r.identity.Zone,
+		ID: r.identity.ID, URL: r.identity.URL, DC: r.identity.DC, Host: r.identity.Host,
 		CapacityBytes: fs.Blocks * uint64(fs.Bsize),
 		FreeBytes:     fs.Bavail * uint64(fs.Bsize),
 		Groups:        groups,
 		SyncedGroups:  []uint32{},
+		Volumes:       volumes,
 	}
 	if r.syncer != nil {
 		hb.SyncedGroups = r.syncer.SyncedGroups()
