@@ -424,6 +424,8 @@ services:
       OBJSTORE_GC_GRACE: ${OBJSTORE_GC_GRACE:-24h}
       # 시작한 지 이만큼 지나도 끝나지 않은 멀티파트 업로드는 중단(Mini Drive 재개 세션 24h 보다 길게)
       OBJSTORE_MULTIPART_EXPIRE_AFTER: ${OBJSTORE_MULTIPART_EXPIRE_AFTER:-7d}
+      # 본문(단일 PUT·파트)을 이 크기마다 잘라 blob 으로 쓴다(spec 4.4절). 데이터 노드 검증 상한 16MB 이하
+      OBJSTORE_STRIPE_SIZE: ${OBJSTORE_STRIPE_SIZE:-8MB}
     depends_on:
       objectStorage-init:
         condition: service_completed_successfully
