@@ -1,6 +1,6 @@
 # objstore — 직접 만드는 S3 호환 객체 저장소
 
-> 상태: **1차·2차·3차(3-1~3-8) 완료** · 3-8(가상 클러스터 맵)은 `feat/objstore-cluster-map` · 개발 서버 배포는 3-7(2026-12-10)까지
+> 상태: **1차·2차·3차(3-1~3-9) 완료** · 3-9(체크섬 정리)는 `feat/objstore-checksum` · 개발 서버 배포는 3-7(2026-12-10)까지
 > 근거: 『가상 면접 사례로 배우는 대규모 시스템 설계 기초 2』 9장 "S3 유사 객체 저장소"
 > (정리 노트: `~/workspace/study/sysdesign-2-notes-sajacaros/ch09/대규모2_ch09.html`)
 >
@@ -50,7 +50,8 @@
 | 장애 감지 | 하트비트 5초, 다운 15초, 의심 보고 + 확인 탐침 1초, 쓰기 실패 그룹 쉼 5초 |
 | 복구 | 다운 5분 넘으면 대체 → 재복제(복제 1배) / 재구성(4+2 4배, 8+4 8배) |
 | 재균형 | 켜짐, 30초 주기, 한 번에 한 자리, 32 MiB/s, 직접 복사 1배 |
-| 공간 회수 | GC 1시간 주기·유예 24시간, 압축 쓰레기 50% 이상, 멀티파트 만료 7일, 스크럽 24시간·50 MiB/s |
+| 공간 회수 | GC 1시간 주기·유예 24시간, 압축 쓰레기 50% 이상, 멀티파트 만료 7일, 스크럽 24시간·50 MiB/s(봉인 볼륨은 파일 체크섬 한 번) |
+| 체크섬 | 쓰기: needle CRC32C · 봉인: 파일 전체 CRC32C · 읽기: 16 MiB 이하 blob 은 내주기 전 검증 → 손상이면 다른 구성원·조각, 손상 사본은 1분 안에 수리(3.5) · S3 추가 체크섬 대조(2.3) |
 
 ## 1. 구현 범위 — Mini Drive 가 실제로 쓰는 S3 API
 
@@ -81,6 +82,9 @@
 - 자격 증명은 환경 변수 키 쌍 하나(`S3_ACCESS_KEY`/`S3_SECRET_KEY`). IAM·버킷 정책은 없다(교재의 IAM 상자 = "키 한 쌍 = 관리자").
 - **aws-chunked(스트리밍 서명)는 받지 않는다**(501). boto3(Mini Drive 설정)·rclone 은 쓰지 않는다. AWS SDK for Java v2 는 평문 HTTP 에서
   기본으로 쓰므로 테스트 클라이언트에 `chunkedEncodingEnabled(false)`.
+- **S3 추가 체크섬**(`x-amz-checksum-crc32|crc32c|crc64nvme|sha1|sha256`)은 PutObject·UploadPart 에서 본문과 대조하고 응답에 되돌려 준다(2.3).
+  botocore 1.36+ 의 기본값(체크섬 계산 when_supported)은 평문 HTTP 에서 CRC32 를 **헤더로** 싣는다 — 그대로 된다. 끝에 싣는 체크섬
+  (`x-amz-trailer`, aws-chunked — botocore 는 HTTPS 일 때만)은 받지 않는다(501). Mini Drive 는 `when_required` 라 싣지 않는다.
 - RustFS 에서 겪은 함정은 재현하지 않는다: 서명 검증의 Host 는 **받은 그대로**(정규화 안 함), `X-Real-IP`·`Forwarded` 가 붙어도 거절하지 않는다.
 - 지원하지 않는 것: 버킷 하위 리소스(?acl …)·ListBuckets·DeleteBucket, 버전 목록의 delimiter(501).
 
@@ -124,7 +128,7 @@
 |---|---|
 | `PUT /blobs?group=` | 주 노드로서 저장 → `201 {blob_id, group, size, crc32c}`. `X-Objstore-Replicas` 면 부 노드에 같은 id 로 복제 후 응답, `X-Objstore-Shards`(+`X-Objstore-Code: k+m`)면 인코딩해 k+m 노드에 조각을 흩는다 |
 | `PUT /blobs/{id}` | 부 노드로서 사본 저장(`X-Blob-Crc32c` 대조). `?shard=&logical_size=&k=&m=` 면 조각 |
-| `GET`·`HEAD /blobs/{id}` | 200/206(Range). 조각이면 `X-Objstore-Shards`·`X-Objstore-Code` 로 모아(필요하면 복원해) 원래 바이트. `X-Objstore-Raw: 1` 이면 이 노드의 조각 그대로(`X-Objstore-Shard-Index` 응답). `X-Objstore-Shards-Unavailable` 은 닿지 않는다고 알려진 조각 힌트, 응답 `X-Objstore-Unreachable` 은 코디네이터가 닿지 못한 노드 |
+| `GET`·`HEAD /blobs/{id}` | 200/206(Range). 조각이면 `X-Objstore-Shards`·`X-Objstore-Code` 로 모아(필요하면 복원해) 원래 바이트. `X-Objstore-Raw: 1` 이면 이 노드의 조각 그대로(`X-Objstore-Shard-Index` 응답). `X-Objstore-Shards-Unavailable` 은 닿지 않는다고 알려진 조각 힌트, 응답 `X-Objstore-Unreachable` 은 코디네이터가 닿지 못한 노드. 사본(조각)이 손상이면 **500 + `X-Objstore-Corrupt: 1`**(`{"code":"corrupt"}`, 바이트 없이 — 3.5) |
 | `GET /blobs?group=&after=&created_before=&limit=` | 그룹의 살아 있는 blob 목록(id 순) — GC·재복제용 |
 | `DELETE /blobs/{id}` | 삭제 표시. 없어도 204 |
 | `POST /compact`, `POST /scrub`, `GET /stats` | 압축·스크럽 수동 실행, 사용 현황 |
@@ -138,8 +142,23 @@
 | `POST /assign?size=` | 쓸 그룹 → `{group, scheme, primary, replicas, members, data_shards, parity_shards}`. 없으면 503 |
 | `POST /suspect` | `{urls, reporter, group?}` — 확인 탐침 후 의심 표시, `group` 이면 그룹 쉼(8.2·8.3) |
 
-- API 는 받은 본문으로 **MD5(ETag)·SHA256(서명)** 을 계산하며 데이터 노드로 흘려보내고, 데이터 노드는 **CRC32C** 를 계산한다.
-  SHA256 이 서명과 다르거나 업로드가 끊기면 메타데이터를 쓰지 않고 blob 삭제를 보낸다(실패해도 고아는 GC 몫).
+- API 는 받은 본문을 데이터 노드로 흘려보내며 검증용 값을 계산한다(`BlobWriter`). 하나라도 다르거나 업로드가 끊기면 메타데이터를 쓰지 않고
+  blob 삭제를 보낸다(실패해도 고아는 GC 몫).
+
+  | 값 | 언제 | 대조 상대 | 다르면 |
+  |---|---|---|---|
+  | MD5 | 늘(ETag) | `Content-MD5`(있으면) | 400 BadDigest |
+  | SHA256 | 서명이 본문 해시를 덮을 때만 — UNSIGNED-PAYLOAD·presigned 는 비교할 값이 없어 계산하지 않는다 | `x-amz-content-sha256` | 400 XAmzContentSHA256Mismatch |
+  | S3 추가 체크섬 | `x-amz-checksum-*` 가 오면 그 알고리즘(CRC64-NVME 는 JDK 에 없어 표 기반 구현) | 헤더 값 | 400 BadDigest `The CRC32C you specified did not match the calculated checksum.` |
+  | CRC32C | 늘 | 데이터 노드 PUT 응답의 `crc32c`(노드가 받아 디스크에 쓴 바이트 — 복제는 주 needle, 소거 코드는 주 노드가 받아 둔 원본) | 전송 중 손상 → 503(클라이언트 재시도) |
+
+  추가 체크섬 헤더가 둘 이상·base64 길이가 틀림·`x-amz-sdk-checksum-algorithm` 만 있음·이름이 다름은 400 InvalidRequest(S3 문구). 맞으면 응답에
+  같은 헤더를 되돌려 준다. 클라이언트가 crc32c 를 보내면 **같은 값이 클라이언트 → API → 디스크(needle CRC)** 로 이어진다(교재 "프로세스 경계마다
+  체크섬"). 작은 XML 본문(DeleteObjects 등 — botocore 는 Content-MD5 대신 CRC32 를 싣는다)도 체크섬 헤더가 오면 대조한다. 값은 저장하지 않는다(11절).
+
+  실측(격리 스택, boto3 1.44): 기본값 PUT → 응답 `ChecksumCRC32` 일치, `ChecksumAlgorithm='CRC32C'`(awscrt 설치 시 botocore 가 계산)·값 직접 지정 →
+  되돌아옴, 틀린 CRC32·CRC32C → `400 BadDigest`(객체 없음), 관리형 멀티파트 20 MiB(기본·CRC32·SHA256) 바이트 일치, Mini Drive 설정(`when_required`)
+  그대로 됨. Mini Drive 통합 17종·게이트웨이 스모크 11/11 통과.
 - 오류 코드 원칙: 본문이 정말 일찍 끝났을 때(EOF)만 400, 저장소 쪽 실패는 503(클라이언트가 재시도한다).
 
 ### 2.4 Mini Drive 에 끼우기
@@ -243,17 +262,43 @@
 | deleted_at · corrupt_at | 삭제 표시(GC), 스크러버가 찾은 손상 |
 | shard_index · logical_size · data_shards · parity_shards | 소거 코드 조각이면 조각 번호, 원래 blob 크기, 부호 k·m. 통째 blob 이면 NULL. 3-5 전 조각의 부호는 NULL(모름) |
 
-- `volumes(volume_id, size, sealed)` — `size` 는 커밋된 needle 들의 끝(꼬리 자르기 기준).
-- 인덱스: `blobs_volume(volume_id)`, `blobs_group(group_id, blob_id)`(그룹별 목록). 스키마는 `PRAGMA user_version` 마이그레이션(지금 8).
+- `volumes(volume_id, size, sealed, file_crc32c)` — `size` 는 커밋된 needle 들의 끝(꼬리 자르기 기준), `file_crc32c` 는 봉인 볼륨의 파일 전체
+  CRC32C(NULL = 모름, 5.4). 볼륨 끝에 붙이지(footer) 않고 표에 둔 이유: 볼륨 파일 형식·`rebuild-index` 의 needle 훑기·꼬리 자르기 규칙을 건드리지
+  않고, `size` 와 한 곳에 있다. 대가: `data.db` 를 잃으면 파일 체크섬도 잃는다 — 스크러버가 needle 마다 확인한 뒤 다시 채운다.
+- 인덱스: `blobs_volume(volume_id)`, `blobs_group(group_id, blob_id)`(그룹별 목록). 스키마는 `PRAGMA user_version` 마이그레이션(지금 9).
 - 열기: `journal_mode(WAL)`, `synchronous(FULL)`.
 - 부호의 **원본은 그룹(배치 서비스)** 이다. 노드는 읽기·재구성 때 요청·지시의 부호를 쓰고, 이 열은 매핑 재구성과 진단용이다.
 
-### 3.5 읽기와 체크섬
+### 3.5 읽기와 체크섬 (교재 그림 18~20)
 
 - API 가 객체의 세그먼트 목록과 요청 Range 를 맞춰 "어느 blob 의 어디부터 몇 바이트"로 나누고, 세그먼트마다 그룹 구성원에 Range GET 을 보내 이어서 흘린다.
   세그먼트 경계를 넘는 Range 도 이렇게 된다. 데이터 노드는 `ReadAt`(pread)으로 읽는다.
-- CRC 는 blob 을 처음부터 끝까지 읽을 때만 검증한다(불일치면 응답을 끊고 로그). 부분 읽기·안 읽히는 데이터의 손상은 스크러버(5.4)가 잡는다.
 - API 는 헤더를 쓰기 **전에** 본문(첫 세그먼트)을 연다 — 열 수 없으면 200 대신 깔끔한 503.
+
+교재의 체크섬은 세 군데다: ① 객체마다 쓸 때 체크섬을 붙이고(그림 18, 우리: needle 끝 CRC32C), ② 읽기 전용으로 바꾸기 전 파일 전체 체크섬을 붙이고
+(그림 20, 우리: 봉인 볼륨의 `file_crc32c` — 5.4), ③ 읽을 때 계산해 비교해 다르면 **다른 장애 도메인에서 다시 읽는다**(그림 19, 8+4 는 성한 조각 8개가
+모일 때까지 반복해 재구성). ③ 이 이 절이다.
+
+| 결정 | 고른 것 | 이유 |
+|---|---|---|
+| 언제 검증하나 | 저장 엔진 `Options.VerifyMax`(기본 **16 MiB**) 이하 blob 은 **통째로 메모리에 읽어 CRC 를 맞춘 뒤** 요청 범위만 잘라 준다. **Range 요청이어도 전체를 검증** | API 는 언제나 Range 로 읽는다 — 3-8 까지 "전체를 읽을 때만 검증"은 실제로 한 번도 돌지 않았다(12.3). 헤더 전에 손상을 알아야 읽는 쪽이 다른 사본으로 넘어갈 수 있다 |
+| 16 MiB | Mini Drive 의 가장 큰 세그먼트(boto3 관리형 파트·단일 PUT 10 MiB)가 소거 코드를 못 쓰고 복제로 폴백해도 들어간다. 소거 코드 조각은 1/k(8+4 의 10 MiB → 1.25 MiB) | 요청마다 메모리 ≤ 16 MiB(노드 상한 512 MiB, 30명 규모) |
+| 큰 blob | 메모리에 담지 않고 흘려보낸다. 범위가 blob 전체를 덮으면 끝에서 검증해 **응답을 끊는다**(헤더는 이미 나갔다), 부분 범위는 검증하지 않는다 | Mini Drive 에는 없는 크기(다른 S3 클라이언트의 5 GiB 단일 PUT). 11절 |
+| 손상 답 | 500 + `X-Objstore-Corrupt: 1`, 본문 `{"code":"corrupt"}`, 바이트 없음. 그 needle 위치에 `corrupt_at`(스크러버와 같은 표시 — 압축이 옮긴 뒤면 표시 안 함) | 노드는 살아 있다 — 의심(8.2)으로 알리지 않는다 |
+| API(복제) | 손상 답이면 **다음 구성원**에서 읽는다(`ClusterBlobStore`) | 교재의 "다른 장애 도메인" = 같은 그룹의 다른 호스트·DC |
+| 코디네이터(소거 코드) | 자기 조각도 같은 규칙으로 검증하고, 원격 조각의 손상 답은 `ErrCorruptShard` — 둘 다 **닿지 않는 조각과 똑같이** 다른 k 조각으로 복원 | 교재 ③ 그대로. 코디네이터 자신의 조각이 이미 손상 표시면 500 손상 → API 는 다른 구성원을 코디네이터로(503 과 달리 확정 답이 아니다) |
+| 수리 | 손상 표시가 적히면 훅이 `Healer` 를 깨우고(아니면 `DATANODE_HEAL_INTERVAL` 1분마다), 그룹 구성원을 배치 서비스 `GET /cluster` 에서 읽어 **재복제의 기제**(8.4)로 고친다: 복제는 다른 구성원에서 같은 id 를 받아 매핑의 CRC 와 대조(1배), 소거 코드는 다른 k 조각으로 재구성해 처음 저장할 때의 조각 CRC 와 대조(k배). 받은 사본이 손상 행을 바꾼다(`PutWithID` 는 손상 사본을 없는 것으로 친다), 옛 needle 은 쓰레기로 남아 압축이 회수 | 스크러버는 3-8 까지 표시만 하고 그대로 두어 사본 하나가 영영 빠진 채 남았다. 노드는 평소 다른 구성원을 모른다. 출처도 내주기 전에 검증하므로 손상된 출처는 손상으로 답하고 다음 출처로 — 그 출처도 스스로 표시·수리한다 |
+| 못 고치면 | 표시가 남아 다음 주기에 다시. 그동안 그 사본은 내주지 않는다. 구성원이 아닌 그룹(대체된 뒤)·자리가 다른 조각은 건너뛴다(그룹 정리·재복제 몫) | — |
+
+**실측(격리 스택, 15노드, 볼륨 4 MiB, 볼륨 파일의 needle 데이터 한 바이트를 뒤집음)**
+
+| 경우 | GET(바이트 비교) | 흐름 | 수리 |
+|---|---|---|---|
+| 복제 200 KiB, 첫 구성원(dn5) 사본 | 일치 0.07초, Range 일치 | dn5 "체크섬 불일치 — 손상 표시" → API "구성원 dn5 의 사본이 손상됐다 — 다음 구성원" | 9 ms(1배, 200 KiB) |
+| 4+2 2 MiB, 조각 1(원격) | 일치 0.09초, 조각 경계 Range 일치 | 원격이 손상 답 → 코디네이터가 다른 조각으로 복원(API 는 모름) | 32 ms(읽음 2 MiB = 4배) |
+| 8+4 8 MiB, 조각 0(코디네이터 자신)·조각 1 | 일치 0.34초 | "이 노드의 조각이 손상됐다 — 다른 조각으로 복원" | 137·141 ms(각 8 MiB 읽음 = 8배) |
+
+수리 뒤 손상 표시 0, Raw GET 200, 다시 GET 일치.
 
 ### 3.6 object_mapping 은 왜 B+ 트리(SQLite)인가 (교재 토론거리 3)
 
@@ -364,18 +409,37 @@ gc_candidates(blob_id PK, first_seen_at, group_id)
 - 살아 있는 needle 을 **통째로**(헤더·데이터·CRC — v3 조각 정보 포함) 쓰기 볼륨 끝에 복사 → fsync → 매핑의 (볼륨, 위치)만 바꾼다. blob id 그대로라 API·PG 는 모른다.
 - 옛 볼륨은 "은퇴" — 그 파일을 읽는 요청이 모두 끝나면(참조 수 0) 닫고 지운다. 중간에 죽으면 꼬리 자르기·다음 압축이 잇고, 남은 고아 파일은 기동 시 지운다.
 - 그룹을 버리면(대체·옮기기 뒤) 그 사본이 든 쓰기 볼륨을 봉인해 압축이 바로 회수하게 한다.
+- 옮겨 담은 쓰기 볼륨이 봉인되면 다른 볼륨처럼 파일 체크섬이 생긴다(5.4 — 봉인은 한 길 `sealLocked` 뿐). 압축은 needle 을 검증 없이 통째로 옮기지만,
+  봉인 때 needle 마다 확인하므로 옮겨진 손상도 거기서 잡힌다.
 
 ### 5.3 끝나지 않은 멀티파트 업로드 만료
 
 진행 중인 업로드의 파트는 `part_segments` 가 가리켜 GC 가 건드리지 않는다. 시작한 지 `OBJSTORE_MULTIPART_EXPIRE_AFTER`(7d)가 지나면 중단한다
 (S3 수명 주기 AbortIncompleteMultipartUpload). Mini Drive 는 재개 세션을 24h 뒤 스스로 abort 하므로 그 정리가 실패했을 때의 안전망. 수동 `POST /_objstore/expire-uploads`.
 
-### 5.4 스크러버 (교재 「정확성 검증」)
+### 5.4 스크러버와 봉인 체크섬 (교재 「정확성 검증」, 그림 20)
 
-- 살아 있는 needle 마다 헤더(매직·id·길이, v3 조각 정보와 매핑 대조)·데이터 CRC 를 확인. 24h 마다 50 MiB/s 이하(`DATANODE_SCRUB_INTERVAL`·`_RATE_MB`), 수동 `POST /scrub`.
-- 손상이면 `corrupt_at` 을 적고 그 blob 은 **내주지 않는다**(500) — 잘못된 바이트를 정상처럼 보내지 않는다. 복제·소거 코드라 다른 사본·조각으로 읽힌다.
-- 파일이 짧아 못 읽은 것만 손상으로 친다. 그 밖의 I/O 오류는 스크럽을 멈춘다(일시 오류로 멀쩡한 blob 을 영영 못 읽게 하지 않으려고).
-- 교재는 MD5 를 쓰지만 우리는 CRC32C(CPU 가속).
+**봉인 체크섬** — 쓰기 볼륨을 봉인(읽기 전용)하면 뒤에서 파일 `[0, size)` 의 CRC32C 를 계산하고, **needle 마다 확인한 뒤** `volumes.file_crc32c` 에 적는다.
+쓰기 볼륨은 30명 규모에선 며칠씩 열려 있을 수 있다 — 그동안 생긴 손상을 기준에 묻어 버리면 빠른 길이 그것을 영영 못 본다. 1 GiB 를 읽으므로 잠금 밖
+(뒤쪽 고루틴, 닫을 때 멈추고 기다림), 속도는 스크럽과 같은 `DATANODE_SCRUB_RATE_MB`.
+
+**스크러버** — 24h 마다(`DATANODE_SCRUB_INTERVAL`), 수동 `POST /scrub?rate_mb=`. 볼륨 단위로:
+
+| 볼륨 | 하는 일 | 보고(`ScrubReport`) |
+|---|---|---|
+| 봉인 + 체크섬 있음 | 파일을 처음부터 끝까지 **한 번** 읽어 비교 → 맞으면 끝(needle 마다 매핑을 찾고 헤더를 대조하는 일을 건너뜀) | `fast_volumes` |
+| 봉인 + 체크섬 다름 | needle 마다 헤더(매직·id·길이·그룹, v3 조각 정보)·데이터 CRC 를 확인해 망가진 blob 을 표시하고, 방금 계산한 파일 CRC 를 **새 기준**으로 적는다 — 망가진 blob 은 수리(3.5)되어 다른 볼륨으로 가고, 다음 스크럽은 다시 한 번에 끝난다. 지워진 blob 자리(쓰레기)의 손상이면 표시할 것 없이 기준만 바뀐다 | `mismatch_volumes` |
+| 봉인 + 체크섬 없음 | 이 기능 전에 봉인됐거나 봉인 직후 계산 전에 죽었다 — needle 마다 확인한 뒤 채운다(이미 있던 손상은 표시되고 기준에 묻히지 않는다) | `backfilled_volumes` |
+| 쓰기 볼륨 | 아직 자라는 파일 — needle 마다 | — |
+
+- 읽기 속도 상한은 파일 체크섬과 needle 확인을 합쳐 센다. 압축과 동시에 돌아도 된다(볼륨 참조 수, 은퇴한 볼륨은 건너뜀 — 그 needle 은 새 볼륨에서 본다).
+- 손상이면 `corrupt_at` 을 적고 그 blob 은 **내주지 않는다**(500 손상) — 잘못된 바이트를 정상처럼 보내지 않는다. 표시가 수리를 깨운다(3.5).
+- 파일이 짧아 못 읽은 것만 손상으로 친다(짧은 파일은 기준으로 삼지 않는다). 그 밖의 I/O 오류는 스크럽을 멈춘다(일시 오류로 멀쩡한 blob 을 영영 못 읽게 하지 않으려고).
+- 교재는 MD5 를 쓰지만 우리는 CRC32C(CPU 가속 — MinIO 는 HighwayHash, Ceph BlueStore 도 crc32c).
+
+**실측(격리 스택, 볼륨 4 MiB, dn3 의 봉인 볼륨 하나·blob 14개)**: ① 손상 전 `fast_volumes 1, checked 14, new_corrupt 0` ② 봉인 볼륨 안 조각
+needle 데이터 한 바이트를 뒤집자 `mismatch_volumes 1, new_corrupt 1` → 0.5초 안에 수리 ③ 다시 `fast_volumes 1, new_corrupt 0`.
+체크섬을 NULL 로 지우자(옛 볼륨 흉내) `backfilled_volumes 1` → 다음 스크럽 `fast_volumes 1`.
 
 ## 6. 배치와 그룹 (교재 「노드 배정 서비스」 「데이터 저장 흐름」)
 
@@ -738,7 +802,11 @@ X 의 다음 하트비트(LastSeen > SuspectedAt) → 의심 해제
 | 「소거 코드」(그림 15·16, 4+2·8+4) | `datanode/internal/erasure/codec.go`: `New`(코시), `Encode`, `Reconstruct`; `server/erasure.go`: `putErasure`, `getErasure`; `ecio/` | 7.1 |
 | 「복제와 소거 코드 비교」(그림 17, 표 5) | 크기로 방식 고르기 `Assign`; 실측 | 6.2, 7.2 |
 | 복구(소거 코드는 복구가 비싸다) | `repair.go`: `instructionsFor`; `cluster/sync.go`: `pull`, `rebuildShard` | 8.4 |
-| 「정확성 검증」 체크섬 | needle CRC32C, 스크러버 `store/scrub.go` | 3.5, 5.4 |
+| 「정확성 검증」 그림 18 — 쓸 때 객체마다 체크섬 | needle 끝 CRC32C(`needle.go`, `store.go`: `receive`) | 3.1 |
+| 그림 20 — 읽기 전용 전에 파일 전체 체크섬 | 봉인 때 `volumes.file_crc32c`(`scrub.go`: `baselineVolume`, `writers.go`: `sealLocked`), 스크러버 빠른 길 `scrubVolume` | 3.4, 5.4 |
+| 그림 19·(8+4) 읽기 — 계산해 비교, 다르면 다른 장애 도메인에서, 성한 조각 8개까지 반복 후 재구성 | 데이터 노드 `verify.go`: `ReadVerified`(헤더 전 검증), `server.go`: `writeCorrupt`; API `ClusterBlobStore.open`(다음 구성원); 코디네이터 `erasure.go`: `localShard`, `ecio`: `ErrCorruptShard`(닿지 않는 조각처럼 복원); 수리 `cluster/heal.go` | 3.5 |
+| 「정확성 검증」 노트 — S3 추가 체크섬으로 끝에서 끝까지 | `BlobWriter`, `ChecksumAlgorithm`(CRC64-NVME 구현), `ChecksumHeaders` | 2.3 |
+| 백그라운드로 훑기(MinIO scanner, Ceph scrub) | 스크러버 `store/scrub.go` | 5.4 |
 | 「메타데이터 데이터 모델」 버킷·객체 표 | Flyway V1~V4 | 4.1 |
 | 「버킷 내 객체 목록」 | 범위 조건 목록, `COLLATE "C"` | 4.2 |
 | 「객체 버전」 | `VersioningRules`, `ObjectVersions`, Flyway V3 | 4.3 |
@@ -783,6 +851,14 @@ X 의 다음 하트비트(LastSeen > SuspectedAt) → 의심 해제
 | 옛 형식 조각 | v1·v2 로 쓴 조각은 rebuild-index 로 조각 정보를 못 되살린다(개발 서버는 3-4 배포 때 초기화해 해당 없음) | — |
 | 쓰기 볼륨 | FIFO 라 줄 맨 앞 큰 needle 이 뒤를 막을 수 있다, 열린 볼륨 최대 N−1 개가 거의 찬 채 남을 수 있다, N 은 기동 때 고정 | — |
 | 측정 범위 | 쓰기 볼륨 측정은 저장 엔진 직접 호출(HTTP·복제·소거 코드 제외), 모든 실측은 한 머신 | — |
+| 큰 blob 읽기 검증 | 16 MiB(`VerifyMax`) 넘는 blob 은 흘려보내며 전체를 읽을 때만 끝에서 검증 — 손상이면 응답이 끊기고(클라이언트 재시도 시 손상 표시로 다른 구성원) 부분 범위는 검증하지 않는다. Mini Drive 에는 없는 크기 | 조각 단위 체크섬(MinIO 의 블록마다 비트로트 해시) |
+| 헤더 손상 | 읽기 검증은 데이터 CRC 만 본다 — needle 헤더(id·길이)의 손상은 스크러버만 잡는다(내주는 바이트에는 영향 없음) | — |
+| 손상 표시된 코디네이터 | 소거 코드 코디네이터 자신의 조각이 손상 표시면 500 → API 가 다음 구성원으로(왕복 한 번 더, 수리 전까지) | 표시된 조각 없이 코디네이터 노릇 |
+| 수리는 배치 서비스가 필요 | 구성원을 `GET /cluster` 에서 읽는다 — 배치 서비스가 죽어 있으면 수리가 멈춘다(읽기는 다른 구성원으로 계속, 표시가 남아 나중에 고친다) | — |
+| 재복제 출처의 손상 | 출처 목록에 손상 표시된 blob 이 끼면 그 복사가 실패해 작업이 다음 하트비트에 처음부터 다시(건너뛰기로 이어 감). 출처가 스스로 고치면 풀린다 | 출처 목록에서 손상 blob 제외 |
+| 체크섬 저장 | S3 추가 체크섬 값을 저장하지 않는다 — GET·HEAD 의 `ChecksumMode=ENABLED` 응답, 멀티파트 합성 체크섬이 없다 | Flyway 열 + 응답 헤더(단일 PUT 만이면 작다) |
+| 끝에 싣는 체크섬 | aws-chunked(`STREAMING-UNSIGNED-PAYLOAD-TRAILER`)를 받지 않는다 — botocore 기본값도 **HTTPS** 에서는 이것을 쓴다. objstore 는 내부 평문 HTTP 라 지금은 해당 없음 | aws-chunked 해석(디코딩된 길이 `X-Amz-Decoded-Content-Length` 로 데이터 노드에 보냄) |
+| 파일 체크섬 위치 | `data.db` 에 있어 매핑을 잃으면 함께 잃는다(스크러버가 needle 마다 확인 후 다시 채움) | — |
 
 ## 12. 이력
 
@@ -799,7 +875,8 @@ X 의 다음 하트비트(LastSeen > SuspectedAt) → 의심 해제
 | 3-5 | 12-10 | `feat/objstore-store-v3` (3a7d8cc), 4595c41 | needle v3, 쓰기 볼륨 N개, CPU 2개 규칙 |
 | 3-6 | 12-10 | `feat/objstore-rebalance` (cbd9f2b) | 그룹 재균형(계획된 대체) |
 | 3-7 | 12-10 | `feat/objstore-read-suspect` (ed5cb54) | 읽기 의심 보고·확인 탐침·쓰기 그룹 쉼 |
-| 3-8 | 12-10 | `feat/objstore-cluster-map` | 가상 클러스터 맵(DC → 호스트 → 볼륨), DC 상한 배치, 데이터 노드 15개(DC 3 × 호스트 5) |
+| 3-8 | 12-10 | `feat/objstore-cluster-map` (fe1cff0) | 가상 클러스터 맵(DC → 호스트 → 볼륨), DC 상한 배치, 데이터 노드 15개(DC 3 × 호스트 5) |
+| 3-9 | 12-10 | `feat/objstore-checksum` | 체크섬 정리 — 읽기 전 검증·손상이면 다른 구성원/조각·손상 사본 수리, 봉인 볼륨 파일 체크섬과 스크러버 빠른 길, SHA256 은 서명된 본문만, S3 추가 체크섬·API↔노드 CRC32C 대조 |
 
 검증 기준(단계마다): Go `go test -race`, Java `./gradlew test`, 격리 스택 E2E(boto3), Mini Drive 통합 17종(LLM 제외), 게이트웨이 스모크 11/11,
 화면 E2E(Playwright, 위키·채팅 제외).
@@ -836,6 +913,9 @@ X 의 다음 하트비트(LastSeen > SuspectedAt) → 의심 해제
 | 3-7 | 한 요청 안에서 같은 죽은 노드를 거듭 기다림(첫 요청 42초) | 요청 안 힌트(10.4초) |
 | 3-7 | **탐침만 두자 주↔부 끊김에서 쓰기 20/20 실패(81.7초)** — 단위 테스트가 놓친 회귀 | 쓰기 실패 그룹 쉼 |
 | 3-8 | DC 가 통째 돌아올 때 먼저 하트비트를 보낸 호스트가 아직 안 온 같은 DC 호스트를 대체(조각 재구성 낭비, 단위 테스트가 찾음) | 돌아온 노드는 15초 동안 대체 후보가 아님 |
+| 3-9 | **읽기 CRC 검증이 실제로는 한 번도 돌지 않음** — "처음부터 끝까지 읽을 때만" 검증했는데 API 는 언제나 Range 로 읽어 데이터 노드에선 늘 부분 읽기였다(코드 읽기에서 발견) | 16 MiB 이하 blob 은 Range 여도 통째로 검증, 큰 blob 은 범위가 전체를 덮으면 끝에서 검증 |
+| 3-9 | 손상 표시된 사본이 있으면 `PutWithID` 가 "같은 사본이 이미 있다"로 성공 — 성한 사본을 받아도 바꾸지 못함(단위 테스트가 찾음) | 손상 사본은 없는 것으로 친다 |
+| 3-9 | 옮기기 중 끊김 테스트가 5번에 1번꼴 실패(main 에서도) — 가장 작은 조각(195 B)이 두 번째로 오면 1000 B 뒤 끊는 응답이 다 감 | 끊는 지점 100 B |
 
 ## 13. 옛 절 번호 → 이 문서
 
