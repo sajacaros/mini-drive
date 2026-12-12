@@ -44,8 +44,9 @@ type Options struct {
 	// SealSlack 보다 남은 공간이 적은 쓰기 볼륨은 "거의 찼다" — 다른 needle 에 자리가 필요할 때 봉인한다.
 	// 그 전까지는 들어가는 작은 needle 로 채운다. 기본 16 MiB(Mini Drive 파트 8 MiB 의 두 배), VolumeMax/4 이하.
 	SealSlack int64
-	// VerifyMax 이하의 blob 은 읽을 때 통째로 메모리에 읽어 CRC 를 확인한 뒤에 내준다(spec 3.5절). 기본 16 MiB —
-	// Mini Drive 의 가장 큰 세그먼트(boto3 관리형 파트·단일 PUT 10 MiB)가 소거 코드를 못 쓰고 복제로 폴백해도 들어간다.
+	// VerifyMax 이하의 blob 은 읽을 때 통째로 메모리에 읽어 CRC 를 확인한 뒤에 내준다(spec 3.5절). 기본 16 MiB.
+	// API 는 본문을 이 이하의 스트라이프(기본 8 MiB, spec 4.4절)로 잘라 쓰고, 서버는 이보다 큰 새 blob 을 413 으로
+	// 거절한다 — 그래서 새 blob 은 모두 이 검증을 받는다. API 의 StripePolicy.DATANODE_VERIFY_MAX 와 같은 값이어야 한다.
 	// 소거 코드 조각은 그 1/k 라 훨씬 작다.
 	VerifyMax int64
 	// SealChecksumRate 는 봉인할 때 볼륨 파일 체크섬을 계산하는 읽기의 초당 바이트 상한이다(0 이면 제한 없음, spec 5.4절).

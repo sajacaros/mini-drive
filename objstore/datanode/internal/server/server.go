@@ -150,6 +150,15 @@ func (s *Server) put(w http.ResponseWriter, r *http.Request) {
 	if !requireLength(w, r) {
 		return
 	}
+	// 새 blob 은 내주기 전 통째 검증 상한(VerifyMax) 이하여야 한다 — API 가 본문을 그 이하의 스트라이프로 잘라 보낸다
+	// (spec 4.4절). 더 크면 API 설정(OBJSTORE_STRIPE_SIZE)이 잘못된 것이니 받지 않고 드러낸다. 사본·조각 받기(PUT
+	// /blobs/{id})는 막지 않는다 — 스트라이프 전에 쓰인 큰 blob 도 복구·옮기기는 돼야 한다.
+	if max := s.store.VerifyMax(); r.ContentLength > max {
+		s.log.Error("검증 상한보다 큰 새 blob 을 거절한다 — API 스트라이프 크기를 확인할 것", "size", r.ContentLength, "verify_max", max)
+		writeError(w, http.StatusRequestEntityTooLarge,
+			fmt.Sprintf("새 blob(%d 바이트)은 검증 상한 %d 바이트를 넘을 수 없다 — API 스트라이프 크기를 확인할 것", r.ContentLength, max))
+		return
+	}
 	if shards := r.Header.Get(ShardsHeader); shards != "" {
 		s.putErasure(w, r, group, shards)
 		return
@@ -314,7 +323,7 @@ func (s *Server) get(w http.ResponseWriter, r *http.Request) {
 		w.Write(verified)
 		return
 	}
-	// 큰 blob(VerifyMax 초과)은 흘려보내며, 처음부터 끝까지 읽을 때만 끝에서 체크섬을 검증한다(API 는 언제나 Range 로
+	// 큰 blob(VerifyMax 초과 — API 스트라이프(spec 4.4절) 전에 쓰인 것뿐이다)은 흘려보내며, 처음부터 끝까지 읽을 때만 끝에서 체크섬을 검증한다(API 는 언제나 Range 로
 	// 읽으므로 "전체"는 범위가 blob 전체를 덮는 경우다). 헤더는 이미 나갔으므로 손상이 드러나면 연결을 끊어 클라이언트가
 	// 온전한 응답으로 착각하지 않게 한다(Content-Length 만큼 오지 않음). 부분 읽기의 손상은 스크러버(5.4절)가 잡는다.
 	var body io.Reader

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/sajacaros/mini-drive/objstore/datanode/internal/store"
 )
@@ -185,4 +186,45 @@ func TestScrubEndpoint(t *testing.T) {
 	if res.StatusCode != 200 || rep["checked"].(float64) != 1 || rep["new_corrupt"].(float64) != 0 {
 		t.Fatalf("%d %+v", res.StatusCode, rep)
 	}
+}
+
+// 새 blob 은 검증 상한(VerifyMax) 이하만 받는다 — API 가 그 이하의 스트라이프로 잘라 보낸다(spec 4.4절).
+// 사본·조각 받기는 막지 않는다(스트라이프 전에 쓰인 큰 blob 의 복구·옮기기).
+func TestNewBlobOverVerifyMaxRejected(t *testing.T) {
+	st, _, err := store.Open(t.TempDir(), store.Options{VerifyMax: 1024})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(New(st, "secret", slog.New(slog.DiscardHandler)))
+	t.Cleanup(func() { ts.Close(); st.Close() })
+
+	if res := do(t, "PUT", ts.URL+"/blobs", make([]byte, 1024), nil); res.StatusCode != http.StatusCreated {
+		t.Fatalf("상한과 같은 크기 %d", res.StatusCode)
+	}
+	res := do(t, "PUT", ts.URL+"/blobs", make([]byte, 1025), nil)
+	msg, _ := io.ReadAll(res.Body)
+	if res.StatusCode != http.StatusRequestEntityTooLarge || !bytes.Contains(msg, []byte("스트라이프")) {
+		t.Fatalf("상한 초과 %d %s", res.StatusCode, msg)
+	}
+	// 소거 코드 쓰기도 같은 문으로 들어온다(조각을 흩기 전에 거절)
+	if res := do(t, "PUT", ts.URL+"/blobs", make([]byte, 1025),
+		map[string]string{ShardsHeader: "http://a,http://b,http://c,http://d,http://e,http://f"}); res.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("소거 코드 상한 초과 %d", res.StatusCode)
+	}
+	if n := len(mustList(t, st)); n != 1 {
+		t.Fatalf("거절한 본문이 남았다: blob %d개", n)
+	}
+	id := store.NewBlobID()
+	if res := do(t, "PUT", ts.URL+"/blobs/"+id.String(), make([]byte, 4096), nil); res.StatusCode != http.StatusCreated {
+		t.Fatalf("큰 사본 받기 %d", res.StatusCode)
+	}
+}
+
+func mustList(t *testing.T, st *store.Store) []store.BlobMeta {
+	t.Helper()
+	blobs, err := st.List(1, "", time.Now().Add(time.Hour), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return blobs
 }

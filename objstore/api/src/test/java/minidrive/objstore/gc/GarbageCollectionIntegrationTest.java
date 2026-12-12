@@ -143,6 +143,32 @@ class GarbageCollectionIntegrationTest {
         assertThat(blobs.contains(kept)).as("완료된 객체").isTrue();
     }
 
+    private static java.util.List<BlobId> blobIds(minidrive.objstore.domain.object.Segments segments) {
+        return segments.items().stream().map(minidrive.objstore.domain.object.Segment::blobId).toList();
+    }
+
+    /** 3-10: 스트라이프로 blob 이 여럿인 파트·객체도 모두 회수한다. */
+    @Test
+    void 다시_올린_파트와_지운_객체의_스트라이프_blob_을_모두_회수한다() throws Exception {
+        int stripedSize = 17 << 20; // 8 + 8 + 1 MiB
+        UploadId upload = multipart.initiate(at("stripe/mp"), new ObjectMetadata(null, null)).id();
+        java.util.List<BlobId> oldPart = blobIds(multipart.uploadPart(at("stripe/mp"), upload, new PartNumber(1),
+                body(stripedSize)).segments());
+        java.util.List<BlobId> newPart = blobIds(multipart.uploadPart(at("stripe/mp"), upload, new PartNumber(1),
+                body(stripedSize)).segments());
+        java.util.List<BlobId> object = blobIds(objects.put(at("stripe/obj"), new ObjectMetadata(null, null),
+                body(stripedSize)).segments());
+        assertThat(oldPart).hasSize(3);
+        assertThat(object).hasSize(3);
+        objects.delete(at("stripe/obj"), Optional.empty());
+
+        collectTwice();
+
+        assertThat(oldPart).as("같은 번호로 다시 올려 버려진 파트의 스트라이프").noneMatch(blobs::contains);
+        assertThat(object).as("지운 객체의 스트라이프").noneMatch(blobs::contains);
+        assertThat(newPart).as("진행 중 업로드의 현재 파트").allMatch(blobs::contains);
+    }
+
     @Test
     void 다른_인스턴스가_잠금을_쥐고_있으면_건너뛴다() throws Exception {
         try (Connection other = dataSource.getConnection(); Statement statement = other.createStatement()) {

@@ -78,6 +78,9 @@ class S3ApiIntegrationTest {
     @LocalServerPort
     int port;
 
+    @org.springframework.beans.factory.annotation.Autowired
+    BlobStore blobStore;
+
     private S3Client s3;
 
     @BeforeEach
@@ -284,6 +287,64 @@ class S3ApiIntegrationTest {
 
         // 완료된 업로드는 더 없다
         assertThat(status(() -> s3.listParts(b -> b.bucket(BUCKET).key(key).uploadId(uploadId)))).isEqualTo(404);
+    }
+
+    /** 3-10: 본문은 8 MiB 스트라이프마다 blob 하나 — 클라이언트 단위가 커도 blob 은 8 MiB 를 넘지 않는다(spec 4.4절). */
+    @Test
+    void 큰_본문은_스트라이프로_잘려_저장되고_한_객체로_읽힌다() throws Exception {
+        int stripe = 8 * MIB;
+        byte[] data = random(2 * stripe + 5);
+        put("stripe/single", data);
+        assertThat(get("stripe/single")).isEqualTo(data);
+        HeadObjectResponse head = s3.headObject(b -> b.bucket(BUCKET).key("stripe/single"));
+        assertThat(head.contentLength()).isEqualTo(data.length);
+        assertThat(head.eTag()).as("ETag 는 본문 전체의 MD5 그대로").isEqualTo("\"" + md5Hex(data) + "\"");
+        for (int[] range : new int[][] {{stripe - 3, stripe + 2}, {stripe, stripe}, {2 * stripe - 1, 2 * stripe + 4},
+                {0, 3 * MIB}, {data.length - 1, data.length - 1}}) {
+            byte[] got = s3.getObjectAsBytes(b -> b.bucket(BUCKET).key("stripe/single")
+                    .range("bytes=%d-%d".formatted(range[0], range[1]))).asByteArray();
+            assertThat(got).as("bytes=%d-%d", range[0], range[1])
+                    .isEqualTo(java.util.Arrays.copyOfRange(data, range[0], range[1] + 1));
+        }
+
+        // 멀티파트: 10 MiB 파트(→ 8 + 2) 를 다른 내용으로 다시 올린 뒤 완료
+        String key = "stripe/multipart";
+        String uploadId = s3.createMultipartUpload(b -> b.bucket(BUCKET).key(key)).uploadId();
+        byte[] first = random(10 * MIB), replaced = random(10 * MIB + 1), last = random(3);
+        s3.uploadPart(b -> b.bucket(BUCKET).key(key).uploadId(uploadId).partNumber(1), RequestBody.fromBytes(first));
+        String e1 = s3.uploadPart(b -> b.bucket(BUCKET).key(key).uploadId(uploadId).partNumber(1),
+                RequestBody.fromBytes(replaced)).eTag();
+        String e2 = s3.uploadPart(b -> b.bucket(BUCKET).key(key).uploadId(uploadId).partNumber(2),
+                RequestBody.fromBytes(last)).eTag();
+        assertThat(e1).isEqualTo("\"" + md5Hex(replaced) + "\"");
+        assertThat(s3.listParts(b -> b.bucket(BUCKET).key(key).uploadId(uploadId)).parts().getFirst().size())
+                .isEqualTo(replaced.length);
+        s3.completeMultipartUpload(b -> b.bucket(BUCKET).key(key).uploadId(uploadId).multipartUpload(
+                CompletedMultipartUpload.builder().parts(CompletedPart.builder().partNumber(1).eTag(e1).build(),
+                        CompletedPart.builder().partNumber(2).eTag(e2).build()).build()));
+        ByteArrayOutputStream expected = new ByteArrayOutputStream();
+        expected.writeBytes(replaced);
+        expected.writeBytes(last);
+        byte[] whole = expected.toByteArray();
+        assertThat(get(key)).isEqualTo(whole);
+        // 스트라이프 경계(8 MiB)와 파트 경계(10 MiB + 1)를 함께 넘는 범위
+        byte[] across = s3.getObjectAsBytes(b -> b.bucket(BUCKET).key(key)
+                .range("bytes=%d-%d".formatted(stripe - 1, whole.length - 1))).asByteArray();
+        assertThat(across).isEqualTo(java.util.Arrays.copyOfRange(whole, stripe - 1, whole.length));
+
+        // 파트 복사는 원본 blob 의 일부 구간을 가리킬 뿐이라 blob 이 커지지 않는다
+        String copyKey = "stripe/copy";
+        String copyUpload = s3.createMultipartUpload(b -> b.bucket(BUCKET).key(copyKey)).uploadId();
+        String ce = s3.uploadPartCopy(b -> b.sourceBucket(BUCKET).sourceKey("stripe/single").destinationBucket(BUCKET)
+                .destinationKey(copyKey).uploadId(copyUpload).partNumber(1)
+                .copySourceRange("bytes=%d-%d".formatted(stripe - 10, 2 * stripe + 4))).copyPartResult().eTag();
+        s3.completeMultipartUpload(b -> b.bucket(BUCKET).key(copyKey).uploadId(copyUpload).multipartUpload(
+                CompletedMultipartUpload.builder().parts(CompletedPart.builder().partNumber(1).eTag(ce).build()).build()));
+        assertThat(get(copyKey)).isEqualTo(java.util.Arrays.copyOfRange(data, stripe - 10, 2 * stripe + 5));
+
+        assertThat(((InMemoryBlobStore) blobStore).list(java.util.Optional.empty(), java.time.Instant.MAX, Integer.MAX_VALUE))
+                .as("어떤 blob 도 스트라이프보다 크지 않다")
+                .allSatisfy(blob -> assertThat(blob.size()).isLessThanOrEqualTo(stripe));
     }
 
     @Test
