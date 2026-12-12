@@ -320,6 +320,7 @@ func TestVolumeIDsNeverReused(t *testing.T) {
 	if err := s.sealVolumes([]uint32{2}); err != nil {
 		t.Fatal(err)
 	}
+	s.bg.Wait() // 봉인 체크섬 계산이 볼륨 2 를 읽고 있으면 압축이 지우기를 미룬다
 	reader, err := s.Get(mustFirstLive(t, s, 1)) // 볼륨 1 읽기는 상관없다
 	if err != nil {
 		t.Fatal(err)
