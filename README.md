@@ -349,6 +349,8 @@ npx playwright test
 backend/    FastAPI — app/{api,services,models,schemas,core}, alembic/, tests/
 frontend/   React SPA — src/{api,components,lib,pages}, e2e/
 nginx/      게이트웨이
+mobile/     BeeMate 안드로이드 앱 (Flutter, mobile/beemate/README.md)
+downloads/  게이트웨이 /downloads/ 로 내주는 파일 (beemate.apk — 커밋하지 않음)
 deploy/     서브패스 배포 자산 (DEPLOY.md, compose, nginx snippet)
 scripts/    backup.sh / restore.sh
 spec/       PRD + 설계 문서 (wiki-index, permissions, trash-retention-purge …)

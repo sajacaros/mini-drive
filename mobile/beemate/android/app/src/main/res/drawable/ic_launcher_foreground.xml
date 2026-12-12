@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- BeeMate 앱 아이콘 전경: 벌집 일곱 칸(가운데만 흰색). 108dp 캔버스, 안전 영역 66dp 안 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#FFFFFF" android:pathData="M54.00,47.60 L59.54,50.80 L59.54,57.20 L54.00,60.40 L48.46,57.20 L48.46,50.80 Z" />
+    <path android:fillColor="#5A3E00" android:pathData="M66.47,47.60 L72.01,50.80 L72.01,57.20 L66.47,60.40 L60.93,57.20 L60.93,50.80 Z" />
+    <path android:fillColor="#5A3E00" android:pathData="M41.53,47.60 L47.07,50.80 L47.07,57.20 L41.53,60.40 L35.99,57.20 L35.99,50.80 Z" />
+    <path android:fillColor="#5A3E00" android:pathData="M60.24,36.80 L65.78,40.00 L65.78,46.40 L60.24,49.60 L54.69,46.40 L54.69,40.00 Z" />
+    <path android:fillColor="#5A3E00" android:pathData="M47.76,36.80 L53.31,40.00 L53.31,46.40 L47.76,49.60 L42.22,46.40 L42.22,40.00 Z" />
+    <path android:fillColor="#5A3E00" android:pathData="M60.24,58.40 L65.78,61.60 L65.78,68.00 L60.24,71.20 L54.69,68.00 L54.69,61.60 Z" />
+    <path android:fillColor="#5A3E00" android:pathData="M47.76,58.40 L53.31,61.60 L53.31,68.00 L47.76,71.20 L42.22,68.00 L42.22,61.60 Z" />
+</vector>

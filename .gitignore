@@ -66,3 +66,7 @@ Thumbs.db
 
 # 로컬 전용 접속 정보 (커밋 금지)
 env
+
+# 게이트웨이 /downloads/ 로 내주는 파일 — 바이너리는 커밋하지 않는다
+/downloads/*
+!/downloads/README.md
