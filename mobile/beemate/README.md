@@ -1,0 +1,64 @@
+# BeeMate — 안드로이드 앱
+
+폰에서 내 PC 로 사진·파일을 바로 보내는 앱. 설계는 `spec/beemate.md`(「폰 앱 — 3단계」), 받는 쪽은 드라이브 웹의
+`/beemate` 탭이다.
+
+## 쓰는 법
+
+1. 폰 브라우저로 드라이브의 BeeMate 페이지(`https://rnd.dacon.kr/drive/beemate`)를 열고 **Android 앱 받기**.
+   또는 바로 `https://rnd.dacon.kr/drive/downloads/beemate.apk`.
+2. 처음이면 "출처를 알 수 없는 앱 설치"를 그 브라우저에 허용 → 설치. HyperOS(샤오미·포코)는 보안 검사 경고가 떠도 설치.
+3. 드라이브 계정으로 로그인. 이 폰이 기기로 등록된다(이름·★·숨김은 PC 의 BeeMate 탭 기기 관리에서).
+4. PC 에서 드라이브의 BeeMate 탭을 열어 둔다 → 앱 오른쪽 벽에 그 PC 가 나온다.
+5. 보내기
+   - **끌기**: 최근 사진·동영상을 길게 눌러 오른쪽 벽의 기기에 놓는다. 여러 개 고른 뒤 끌면 고른 것 전부.
+   - **고르고 보내기**: 눌러서 여러 개 고르고 벽의 기기를 누르거나 왼쪽 아래 "N개 보내기".
+   - **공유 메뉴**: 다른 앱(갤러리·파일·카톡…)에서 공유 → BeeMate → 기기. 사진이 아닌 파일도 된다.
+
+업데이트는 새 APK 를 받아 덮어 설치한다(로그인 유지).
+
+## 구조
+
+| 파일 | |
+|---|---|
+| `lib/session.dart` | 서버 주소·토큰·`client_id`(설치마다 한 번) — `flutter_secure_storage` |
+| `lib/api.dart` | `/api/auth/*`, `/api/beemate/*`. 401 이면 refresh 한 번만(동시 요청도 하나로 — 서버는 refresh 재사용을 탈취로 보고 세션을 모두 폐기) |
+| `lib/uploads.dart` | 보내기 줄(동시 2개, 진행률, 다시 보내기·취소) |
+| `lib/app_state.dart` | 보낼 곳 목록(15초마다 — 서버 켜짐 TTL 75초), 기기 등록 |
+| `lib/screens/home_screen.dart` | 최근 미디어 그리드 + 오른쪽 벽(`DragTarget`) |
+| `lib/screens/share_screen.dart` | 공유 메뉴로 들어온 파일 (`receive_sharing_intent`) |
+
+## 개발
+
+```bash
+cd mobile/beemate
+~/tools/flutter/bin/flutter test            # API·세션 단위 테스트(가짜 서버)
+~/tools/flutter/bin/flutter build apk --debug
+```
+
+디버그 빌드만 평문 HTTP 를 허용한다(`android/app/src/debug/AndroidManifest.xml`) — 에뮬레이터에서 로컬 격리
+스택에 붙을 때 로그인 화면의 서버 주소를 `http://10.0.2.2:7410` 으로. 릴리스는 https 만.
+
+`receive_sharing_intent` 1.9 가 compileSdk 37 을 요구해 `android/app/build.gradle.kts` 에서 37 로 올렸다
+(SDK 의 `platforms/android-37.0` 필요).
+
+## 서명 키와 배포
+
+릴리스 서명 키는 저장소 밖 `~/.android/beemate-release.jks`, 비밀번호는 `android/key.properties`(gitignore):
+
+```
+storePassword=…
+keyPassword=…
+keyAlias=beemate
+storeFile=/home/…/.android/beemate-release.jks
+```
+
+**이 키를 잃으면 폰에서 덮어 설치가 안 된다**(앱을 지우고 다시 깔아야 함). 키스토어와 key.properties 를 함께 백업할 것.
+
+```bash
+mobile/beemate/scripts/release.sh            # → downloads/beemate.apk (arm64)
+mobile/beemate/scripts/release.sh --deploy   # + 개발 서버 /var/local/flex-drive/downloads/
+```
+
+게이트웨이 nginx 가 리포 루트 `downloads/` 를 `/downloads/` 로 내준다(`nginx/conf.d/default.conf`). 버전을 올릴 때는
+`pubspec.yaml` 의 `version: x.y.z+N` 에서 `N`(versionCode)을 꼭 올린다 — 같거나 낮으면 덮어 설치가 거절된다.
