@@ -1,8 +1,9 @@
-"""beemate_devices / beemate_transfers — 내 기기끼리 파일 보내기 (spec/beemate.md).
+"""beemate_devices / beemate_transfers / beemate_folders — 내 기기끼리 파일 보내기
+(spec/beemate.md).
 
-드라이브 파일(`files`)과 분리한다. 전송은 거쳐 가는 데이터라 받는 순간 행을 지우고, 할당량·
-버전·위키·파일 이벤트 어느 것도 타지 않는다. 상태 컬럼을 두지 않는 것도 같은 이유다 — 행이
-있으면 아직 안 받은 것이다.
+보낸 파일은 보낸 사람 드라이브의 BeeMate 폴더에 **드라이브 파일로** 저장된다(2026-12-13 변경
+— 할당량에 포함, 30일 뒤 휴지통). 전송 행은 "이 파일을 저 기기에 알렸다"는 알림이고, 받으면
+지우지 않고 delivered_at 을 찍는다.
 """
 
 from __future__ import annotations
@@ -55,7 +56,10 @@ class BeemateDevice(Base):
 
 
 class BeemateTransfer(Base):
-    """아직 받지 않은 전송 한 건. 받으면(DELETE) 오브젝트와 함께 사라진다."""
+    """BeeMate 폴더의 파일 하나를 기기 하나에 알린 것.
+
+    받으면 delivered_at 을 찍는다(파일은 드라이브에 남는다).
+    """
 
     __tablename__ = "beemate_transfers"
 
@@ -70,16 +74,40 @@ class BeemateTransfer(Base):
     from_device_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("beemate_devices.id", ondelete="SET NULL"), nullable=True
     )
+    # 드라이브 파일 — 영구 삭제되면 알림도 의미가 없어 CASCADE.
+    # 휴지통에 있는 동안은 받을 수 없다(조회 조건).
+    file_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("files.id", ondelete="CASCADE"), nullable=False
+    )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     mime_type: Mapped[str] = mapped_column(String(100), nullable=False)
     size: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    object_key: Mapped[str] = mapped_column(String(500), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+    # 받는 쪽이 받음 확인을 보낸 시각. NULL 이면 아직 안 받은 것.
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
         # 수신 목록(기기별)과 만료 정리(시각순)가 두 주 조회다.
         Index("idx_beemate_transfers_device", "to_device_id", "created_at"),
         Index("idx_beemate_transfers_created", "created_at"),
+        Index("idx_beemate_transfers_file", "file_id"),
+    )
+
+
+class BeemateFolder(Base):
+    """사용자의 BeeMate 폴더(드라이브 루트 아래 "BeeMate").
+
+    이름을 바꾸거나 옮겨도 이 행이 가리키는 폴더를 쓴다. 폴더가 영구 삭제되면 행도 지워지고
+    (CASCADE), 휴지통에 있으면 다음 보내기 때 새로 만든다.
+    """
+
+    __tablename__ = "beemate_folders"
+
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    folder_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("files.id", ondelete="CASCADE"), nullable=False
     )

@@ -102,12 +102,11 @@ class Settings(BaseSettings):
     # 회차당 개별 SSE 이벤트 상한. 초과하면 소유자별 요약 1건으로 접는다(이벤트 폭주 방지).
     trash_purge_event_cap: int = Field(default=200, ge=0)
 
-    # BeeMate — 내 기기끼리 파일 보내기 (spec/beemate.md).
-    # 받지 않은 전송은 TTL 뒤 목록에서 빠지고 purger 회차·다음 전송 때 지운다.
-    # pending 상한은 꺼진 기기로 계속 보내 저장소를 채우는 것을 막는다(사용자당 합계).
-    beemate_transfer_ttl_hours: int = Field(default=24, ge=1)
+    # BeeMate — 내 기기끼리 파일 보내기 (spec/beemate.md). 보낸 파일은 보낸 사람 드라이브의
+    # BeeMate 폴더에 저장되고(할당량 포함) 이 기간 뒤 purger 회차가 휴지통으로 보낸다.
+    # 안 받은 알림도 이때 사라진다.
+    beemate_retention_days: int = Field(default=30, ge=1)
     beemate_max_file_bytes: int = Field(default=500 * 1024 * 1024, ge=1)
-    beemate_max_pending_bytes: int = Field(default=2 * 1024 * 1024 * 1024, ge=1)
     # 기기는 접속만 해도 자동 등록되므로 상한을 넉넉히 두고, 즐겨찾기가 아닌 기기는 이 기간
     # 접속이 없으면 purger 회차가 지운다.
     beemate_max_devices: int = Field(default=50, ge=1)

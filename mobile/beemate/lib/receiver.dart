@@ -98,6 +98,9 @@ class Receiver extends ChangeNotifier {
   String? receiving; // 지금 받는 파일 이름
   int receivingDone = 0, receivingTotal = 0;
 
+  /// 서버가 "내 기기 목록·접속 여부가 바뀌었다"(devices 신호)고 알릴 때 — 보낼 곳 목록을 다시 읽는다.
+  VoidCallback? onDevicesChanged;
+
   /// 하나 받을 때마다(스낵바·그리드 새로 고침).
   final _arrivals = StreamController<Received>.broadcast();
   Stream<Received> get arrivals => _arrivals.stream;
@@ -144,6 +147,8 @@ class Receiver extends ChangeNotifier {
             unawaited(pull());
           } else if (event['type'] == 'pending') {
             unawaited(pull());
+          } else if (event['type'] == 'devices') {
+            onDevicesChanged?.call();
           }
         }
       } on SignedOutException {

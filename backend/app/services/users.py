@@ -14,7 +14,7 @@ from app.core.security import (
     validate_password_policy,
     verify_password,
 )
-from app.models import File, User
+from app.models import BeemateFolder, File, User
 from app.models.enums import UserStatus
 
 # 루트 폴더 행 규약 (PRD 5.2). parent_folder_id=NULL 은 루트 행에만 허용된다.
@@ -147,5 +147,21 @@ async def create_root_folder(session: AsyncSession, user: User) -> File:
         is_folder=True,
     )
     session.add(root)
+    await session.flush()
+    # BeeMate 폴더 — 내 기기끼리 보낸 파일이 쌓이는 곳(spec/beemate.md).
+    # 지우면 다음 보내기 때 다시 만든다.
+    beemate = File(
+        user_id=user.id,
+        group_id=None,
+        parent_folder_id=root.id,
+        name="BeeMate",
+        file_key="",
+        mime_type=None,
+        size=0,
+        is_folder=True,
+    )
+    session.add(beemate)
+    await session.flush()
+    session.add(BeemateFolder(user_id=user.id, folder_id=beemate.id))
     await session.flush()
     return root

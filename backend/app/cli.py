@@ -131,10 +131,10 @@ async def _reconcile_wiki_cli(*, dry_run: bool) -> int:
 
 
 async def _purge_beemate() -> beemate_service.PurgeResult:
-    """만료된 BeeMate 전송을 지운다 (spec/beemate.md 「정리」).
+    """BeeMate 정리 (spec/beemate.md 「정리」).
 
-    휴지통 회차에 얹는다 — 보낼 때마다 그 사용자 몫은 지우므로, 여기 오는 것은 다시 보내지
-    않는 사용자의 몫뿐이라 하루 1회면 충분하다. 만료분은 조회 조건으로 이미 안 보인다.
+    BeeMate 폴더의 30일 지난 파일을 휴지통으로 보내고, 지난 알림 행과 오래 안 쓴 기기를 지운다.
+    휴지통 회차에 얹는다(하루 1회면 충분 — 만료분은 조회 조건으로 이미 안 보인다).
     """
     async with SessionFactory() as session:
         result = await beemate_service.purge_expired(session, get_storage())
@@ -225,7 +225,7 @@ async def _purge_trash(*, dry_run: bool, loop: bool) -> int:
         except Exception:  # noqa: BLE001 - BeeMate 정리 실패가 휴지통 회차 보고를 막지 않는다
             log.exception("beemate_purge_failed")
         else:
-            if beemate.deleted or beemate.failed or beemate.devices_removed:
+            if beemate.deleted or beemate.trashed or beemate.failed or beemate.devices_removed:
                 log.info("beemate_purge_done", **asdict(beemate))
         try:
             drift = await _reconcile_wiki()

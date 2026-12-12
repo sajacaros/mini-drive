@@ -64,7 +64,7 @@ class _LoginScreenState extends State<LoginScreen> {
                     const SizedBox(height: 8),
                     Text('BeeMate', textAlign: TextAlign.center, style: theme.textTheme.headlineMedium),
                     const SizedBox(height: 4),
-                    Text('폰에서 내 PC 로 바로 보내기', textAlign: TextAlign.center, style: theme.textTheme.bodyMedium),
+                    Text('내 폰·PC 끼리 바로 주고받기', textAlign: TextAlign.center, style: theme.textTheme.bodyMedium),
                     const SizedBox(height: 32),
                     TextField(
                       controller: _email,

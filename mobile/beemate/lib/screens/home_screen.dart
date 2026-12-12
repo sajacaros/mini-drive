@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:mime/mime.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:photo_manager_image_provider/photo_manager_image_provider.dart';
@@ -139,6 +140,39 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (mounted) setState(_selected.clear);
   }
 
+  /// 찍어서 바로 보내기 — 찍은 사진은 갤러리(Pictures/BeeMate)에도 남기고, 보낼 곳을 고르면 보낸다.
+  Future<void> _takePhoto() async {
+    final app = AppScope.of(context);
+    final messenger = ScaffoldMessenger.of(context);
+    final XFile? shot;
+    try {
+      shot = await ImagePicker().pickImage(source: ImageSource.camera, requestFullMetadata: true);
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('카메라를 열지 못했습니다: $e')));
+      return;
+    }
+    if (shot == null || !mounted) return;
+    final now = DateTime.now();
+    String two(int n) => n.toString().padLeft(2, '0');
+    final name = 'BeeMate_${now.year}${two(now.month)}${two(now.day)}_${two(now.hour)}${two(now.minute)}${two(now.second)}.jpg';
+    try {
+      await saveToMediaStore(shot.path, name, 'image/jpeg');
+      if (_permission?.hasAccess ?? false) unawaited(_reload());
+    } catch (_) {
+      // 갤러리 저장 실패해도 보내기는 한다
+    }
+    if (!mounted) return;
+    final target = await pickTarget(context);
+    if (target == null) {
+      messenger.showSnackBar(const SnackBar(content: Text('보내지 않았습니다 — 사진은 갤러리 BeeMate 앨범에 있습니다.')));
+      return;
+    }
+    HapticFeedback.mediumImpact();
+    app.uploads.enqueue([
+      OutgoingFile(path: shot.path, name: name, size: await shot.length(), mimeType: 'image/jpeg'),
+    ], target);
+  }
+
   Future<void> _sendSelected() async {
     final target = await pickTarget(context);
     if (target == null || !mounted) return;
@@ -203,7 +237,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       // 오른쪽 벽을 가리지 않게 왼쪽 아래
       floatingActionButtonLocation: FloatingActionButtonLocation.startFloat,
       floatingActionButton: _selected.isEmpty
-          ? null
+          ? FloatingActionButton.extended(
+              heroTag: 'camera',
+              onPressed: _takePhoto,
+              icon: const Icon(Icons.photo_camera),
+              label: const Text('찍어서 보내기'),
+            )
           : FloatingActionButton.extended(
               onPressed: _sendSelected,
               icon: const Icon(Icons.send),
@@ -402,7 +441,7 @@ class _WallSlot extends StatelessWidget {
       onAcceptWithDetails: (d) => onDrop(d.data),
       builder: (context, candidates, _) {
         final over = candidates.isNotEmpty;
-        return Padding(
+        final slot = Padding(
           padding: const EdgeInsets.fromLTRB(6, 3, 6, 3),
           child: Material(
             color: over ? scheme.primary : scheme.surface,
@@ -432,6 +471,8 @@ class _WallSlot extends StatelessWidget {
             ),
           ),
         );
+        // 꺼져 있는 ★ 기기는 흐리게 — 놓을 수는 있다(켜지면 받는다)
+        return device.online || over ? slot : Opacity(opacity: 0.5, child: slot);
       },
     );
   }

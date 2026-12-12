@@ -110,9 +110,10 @@ async def events(
 ) -> StreamingResponse:
     """이 클라이언트의 SSE 스트림. 붙는 순간 기기를 찾거나 만든다(등록 화면이 없다).
 
-    프레임: `hello`(기기 id) 한 번, 이후 `pending` 신호만. 내용은 싣지 않는다 — 신호를 받으면
-    `GET /transfers` 로 당겨 간다. `/api/files/events` 와 같은 처리로 Bearer 인증(fetch 스트리밍),
-    rate limit 없음, 요청 세션은 스트림 전에 놓아준다.
+    프레임: `hello`(기기 id) 한 번, 이후 `pending`(새 전송 → `GET /transfers` 로 당긴다)과
+    `devices`(내 기기 목록·켜짐이 바뀜 → `GET /devices` 를 다시 읽는다) 신호. 내용은 싣지
+    않는다. `/api/files/events` 와 같은 처리로 Bearer 인증(fetch 스트리밍), rate limit 없음,
+    요청 세션은 스트림 전에 놓아준다.
     """
     try:
         device = await beemate_service.register_device(
@@ -121,10 +122,11 @@ async def events(
     except BeemateError as exc:
         raise _http_error(exc) from exc
     device_id = device.id
+    user_id = user.id
     await session.close()
     await beemate_service.mark_seen(device_id)
     return StreamingResponse(
-        beemate_service.subscribe_device_events(device_id),
+        beemate_service.subscribe_device_events(device_id, user_id),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

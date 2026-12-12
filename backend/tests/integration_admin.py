@@ -157,8 +157,8 @@ async def scenario() -> None:
         assert st["users_by_status"]["inactive"] == 1, st  # carol
         assert st["total_users"] == 4, st
         assert st["total_files"] == 2, st
-        # 루트 폴더 3개(admin/alice/bob) 가 폴더로 집계된다.
-        assert st["total_folders"] == 3, st
+        # 루트 폴더 3개(admin/alice/bob)와 가입 때 만든 BeeMate 폴더 3개가 폴더로 집계된다.
+        assert st["total_folders"] == 6, st
         assert st["total_shares"] == {"active": 1, "inactive": 1, "total": 2}, st
         # 시드가 만든 그룹 1 + `@전사` 시스템 그룹 1. 관리자 화면은 조회 전용이라 시스템
         # 그룹도 그대로 세고 목록에도 내보낸다 — 통계와 목록이 어긋나지 않는 쪽을 택했다.

@@ -86,9 +86,11 @@ async def scenario() -> None:
 
         # 2. 목록 (루트)
         r = await c.get("/api/files", headers=alice_h)
-        assert r.status_code == 200 and r.json()["total"] == 1, r.text
-        assert r.json()["items"][0]["id"] == file_id
-        _ok("목록 조회 (total=1)")
+        # 루트에는 가입 때 만든 BeeMate 폴더(spec/beemate.md)와 방금 올린 파일
+        assert r.status_code == 200 and r.json()["total"] == 2, r.text
+        assert [i["name"] for i in r.json()["items"]] == ["BeeMate", "hello.bin"], r.text
+        assert r.json()["items"][1]["id"] == file_id
+        _ok("목록 조회 (BeeMate 폴더 + 올린 파일)")
 
         # 3. 메타데이터
         r = await c.get(f"/api/files/{file_id}", headers=alice_h)
