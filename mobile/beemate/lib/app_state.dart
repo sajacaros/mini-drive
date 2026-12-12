@@ -1,18 +1,22 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:flutter/widgets.dart';
+import 'package:path_provider/path_provider.dart';
 
 import 'api.dart';
 import 'models.dart';
+import 'receiver.dart';
 import 'session.dart';
 import 'uploads.dart';
 
 /// 보낼 곳 목록. 앱이 앞에 있는 동안 15초마다 다시 불러 켜짐 표시를 맞춘다(서버의 켜짐 TTL 75초).
 class Targets extends ChangeNotifier {
-  Targets(this.api);
+  Targets(this.api, {this.onDevices});
 
   final Api api;
+  final void Function(List<Device>)? onDevices;
   List<Device> devices = [];
   bool loading = false;
   String? error;
@@ -24,6 +28,7 @@ class Targets extends ChangeNotifier {
     notifyListeners();
     try {
       devices = await api.targets();
+      onDevices?.call(devices);
       error = null;
     } catch (e) {
       error = e is ApiException ? e.message : '$e';
@@ -55,13 +60,19 @@ class AppState {
   AppState() {
     api = Api(session);
     uploads = Uploads(api);
-    targets = Targets(api);
+    receiver = Receiver(
+      api,
+      tempDir: getTemporaryDirectory,
+      historyFile: () async => File('${(await getApplicationSupportDirectory()).path}/received.json'),
+    );
+    targets = Targets(api, onDevices: (ds) => receiver.deviceNames.addAll({for (final d in ds) d.id: d.name}));
   }
 
   final Session session = Session();
   late final Api api;
   late final Uploads uploads;
   late final Targets targets;
+  late final Receiver receiver;
 
   /// 로그인 전에 공유 메뉴로 받은 파일 — 로그인하면 공유 화면으로 넘긴다.
   final ValueNotifier<List<OutgoingFile>?> pendingShare = ValueNotifier(null);
@@ -74,6 +85,7 @@ class AppState {
       final candidates = [info.name, '${info.brand} ${info.model}'];
       name = candidates.firstWhere((s) => s.trim().isNotEmpty, orElse: () => name).trim();
     } catch (_) {}
+    receiver.deviceName = name;
     await api.registerDevice(name);
   }
 }

@@ -32,3 +32,22 @@ class OutgoingFile {
   final int size;
   final String? mimeType;
 }
+
+/// 서버의 `TransferResponse` — 이 폰으로 온 전송.
+class Transfer {
+  Transfer({required this.id, required this.fromDeviceId, required this.name, required this.mimeType, required this.size});
+
+  final int id;
+  final int? fromDeviceId;
+  final String name;
+  final String mimeType;
+  final int size;
+
+  factory Transfer.fromJson(Map<String, dynamic> j) => Transfer(
+        id: j['id'] as int,
+        fromDeviceId: j['from_device_id'] as int?,
+        name: j['name'] as String,
+        mimeType: j['mime_type'] as String,
+        size: j['size'] as int,
+      );
+}
