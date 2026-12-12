@@ -94,7 +94,7 @@ async def scenario() -> None:
 
         # 2. 트리 구조 확인
         root = await _children(c, alice_h, None)
-        assert set(root) == {"사진", "메모.txt"}, list(root)
+        assert set(root) == {"사진", "메모.txt", "BeeMate"}, list(root)  # BeeMate: 가입 때 생성
         assert root["사진"]["is_folder"] is True
         photos = await _children(c, alice_h, root["사진"]["id"])
         assert set(photos) == {"여행", "프로필.txt"}, list(photos)

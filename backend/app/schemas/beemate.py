@@ -71,5 +71,7 @@ class TransferResponse(BaseModel):
     mime_type: str
     size: int
     created_at: datetime
-    # 만료 시각 — 받는 쪽이 "곧 사라짐"을 보여 줄 수 있게 서버가 계산해 준다.
+    # 만료 시각 — 이때까지 안 받으면 알림이 사라지고, BeeMate 폴더의 파일은 휴지통으로 간다.
     expires_at: datetime
+    # 보낸 사람 드라이브 BeeMate 폴더의 파일
+    file_id: int

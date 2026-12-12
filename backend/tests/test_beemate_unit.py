@@ -76,14 +76,14 @@ def test_sort_favorites_then_online_then_rest() -> None:
     assert [d.id for d in beemate.sort_devices(devices)] == [4, 3, 2, 5, 1]
 
 
-def test_expiry_cutoff_follows_ttl(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(beemate.settings, "beemate_transfer_ttl_hours", 6)
-    now = datetime(2026, 11, 21, 12, tzinfo=UTC)
-    assert beemate.expiry_cutoff(now) == datetime(2026, 11, 21, 6, tzinfo=UTC)
+def test_expiry_cutoff_follows_retention(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(beemate.settings, "beemate_retention_days", 30)
+    now = datetime(2026, 12, 31, 12, tzinfo=UTC)
+    assert beemate.expiry_cutoff(now) == datetime(2026, 12, 1, 12, tzinfo=UTC)
 
 
 def test_transfer_response_carries_expiry(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(beemate.settings, "beemate_transfer_ttl_hours", 24)
+    monkeypatch.setattr(beemate.settings, "beemate_retention_days", 30)
     created = datetime(2026, 11, 21, 9, tzinfo=UTC)
     t = BeemateTransfer(
         id=7,
@@ -93,15 +93,16 @@ def test_transfer_response_carries_expiry(monkeypatch: pytest.MonkeyPatch) -> No
         name="a.png",
         mime_type="image/png",
         size=10,
-        object_key="beemate/1/7",
+        file_id=99,
         created_at=created,
     )
     r = beemate.to_transfer_response(t)
-    assert r.expires_at == created + timedelta(hours=24)
+    assert r.expires_at == created + timedelta(days=30)
+    assert r.file_id == 99
     assert r.from_device_id is None
 
 
 def test_key_and_channel_names() -> None:
-    assert beemate.build_object_key(3, 42) == "beemate/3/42"
     assert beemate.events_channel(5) == "beemate:events:5"
     assert beemate.online_key(5) == "beemate:online:5"
+    assert beemate.user_channel(7) == "beemate:user:7"
