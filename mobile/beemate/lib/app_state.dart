@@ -22,12 +22,20 @@ class Targets extends ChangeNotifier {
   String? error;
   Timer? _timer;
 
+  bool _again = false;
+
   Future<void> refresh() async {
-    if (loading || !api.session.signedIn) return;
+    if (!api.session.signedIn) return;
+    if (loading) {
+      _again = true; // 읽는 중에 온 신호 — 끝나고 한 번 더
+      return;
+    }
     loading = true;
     notifyListeners();
     try {
-      devices = await api.targets();
+      final list = await api.targets();
+      // 접속 중이 먼저(서버 정렬은 ★ 먼저). 같은 무리 안에서는 서버 순서를 지킨다.
+      devices = [...list.where((d) => d.online), ...list.where((d) => !d.online)];
       onDevices?.call(devices);
       error = null;
     } catch (e) {
@@ -36,12 +44,16 @@ class Targets extends ChangeNotifier {
       loading = false;
       notifyListeners();
     }
+    if (_again) {
+      _again = false;
+      await refresh();
+    }
   }
 
   void start() {
     _timer?.cancel();
     refresh();
-    _timer = Timer.periodic(const Duration(seconds: 15), (_) => refresh());
+    _timer = Timer.periodic(const Duration(seconds: 30), (_) => refresh());
   }
 
   void stop() {
@@ -66,6 +78,8 @@ class AppState {
       historyFile: () async => File('${(await getApplicationSupportDirectory()).path}/received.json'),
     );
     targets = Targets(api, onDevices: (ds) => receiver.deviceNames.addAll({for (final d in ds) d.id: d.name}));
+    // 기기 목록은 받기 스트림의 devices 신호로 실시간 갱신한다(주기 갱신은 안전망)
+    receiver.onDevicesChanged = targets.refresh;
   }
 
   final Session session = Session();

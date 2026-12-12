@@ -44,8 +44,8 @@ class NoTargetsHint extends StatelessWidget {
         padding: const EdgeInsets.all(12),
         child: Text(
           compact
-              ? 'PC 에서 드라이브 BeeMate 탭을 열어 두세요'
-              : '보낼 곳이 없습니다.\nPC 에서 드라이브의 BeeMate 탭을 열어 두거나, 그 기기에 ★ 를 켜 두세요.',
+              ? '다른 기기에서 BeeMate 를 켜 두세요'
+              : '보낼 곳이 없습니다.\n다른 폰에서 BeeMate 앱을, PC 에서 드라이브의 BeeMate 탭을 켜 두거나 그 기기에 ★ 를 켜 두세요.',
           textAlign: TextAlign.center,
           style: Theme.of(context).textTheme.bodySmall,
         ),
@@ -71,17 +71,10 @@ Future<Device?> pickTarget(BuildContext context) {
               const SizedBox(height: 8),
               if (devices.isEmpty && targets.loading) const Padding(padding: EdgeInsets.all(24), child: CircularProgressIndicator()),
               if (devices.isEmpty && !targets.loading) NoTargetsHint(),
-              for (final d in devices)
-                ListTile(
-                  leading: Stack(children: [
-                    Icon(platformIcon(d.platform), size: 32),
-                    Positioned(right: 0, bottom: 0, child: OnlineDot(online: d.online)),
-                  ]),
-                  title: Text(d.name),
-                  subtitle: Text(d.online ? '켜져 있음' : '꺼져 있음 — 켜지면 받습니다'),
-                  trailing: d.isFavorite ? const Icon(Icons.star, color: Colors.amber) : null,
-                  onTap: () => Navigator.of(ctx).pop(d),
-                ),
+              if (devices.any((d) => d.online)) const _SheetLabel('지금 접속 중'),
+              for (final d in devices.where((d) => d.online)) _TargetTile(d: d, onTap: () => Navigator.of(ctx).pop(d)),
+              if (devices.any((d) => !d.online)) const _SheetLabel('꺼져 있는 ★ 기기 — 켜지면 받습니다'),
+              for (final d in devices.where((d) => !d.online)) _TargetTile(d: d, onTap: () => Navigator.of(ctx).pop(d)),
               const SizedBox(height: 8),
             ],
           ),
@@ -89,6 +82,43 @@ Future<Device?> pickTarget(BuildContext context) {
       },
     ),
   );
+}
+
+class _SheetLabel extends StatelessWidget {
+  const _SheetLabel(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Align(
+        alignment: Alignment.centerLeft,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+          child: Text(text, style: Theme.of(context).textTheme.labelMedium),
+        ),
+      );
+}
+
+class _TargetTile extends StatelessWidget {
+  const _TargetTile({required this.d, required this.onTap});
+
+  final Device d;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => Opacity(
+        opacity: d.online ? 1 : 0.6,
+        child: ListTile(
+          leading: Stack(children: [
+            Icon(platformIcon(d.platform), size: 32),
+            Positioned(right: 0, bottom: 0, child: OnlineDot(online: d.online)),
+          ]),
+          title: Text(d.name),
+          subtitle: Text(d.online ? '접속 중' : '꺼져 있음 — 켜지면 받습니다'),
+          trailing: d.isFavorite ? const Icon(Icons.star, color: Colors.amber) : null,
+          onTap: onTap,
+        ),
+      );
 }
 
 /// 화면 아래의 보내기 진행 표시.

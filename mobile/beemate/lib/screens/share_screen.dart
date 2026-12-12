@@ -59,16 +59,19 @@ class _ShareScreenState extends State<ShareScreen> {
                   const Center(child: Padding(padding: EdgeInsets.all(24), child: CircularProgressIndicator())),
                 if (app.targets.devices.isEmpty && !app.targets.loading) const NoTargetsHint(),
                 for (final d in app.targets.devices)
-                  Card(
-                    child: ListTile(
-                      leading: Stack(children: [
-                        Icon(platformIcon(d.platform), size: 32),
-                        Positioned(right: 0, bottom: 0, child: OnlineDot(online: d.online)),
-                      ]),
-                      title: Text(d.name),
-                      subtitle: Text(d.online ? '켜져 있음' : '꺼져 있음 — 켜지면 받습니다'),
-                      trailing: d.isFavorite ? const Icon(Icons.star, color: Colors.amber) : const Icon(Icons.send),
-                      onTap: () => _send(d),
+                  Opacity(
+                    opacity: d.online ? 1 : 0.6,
+                    child: Card(
+                      child: ListTile(
+                        leading: Stack(children: [
+                          Icon(platformIcon(d.platform), size: 32),
+                          Positioned(right: 0, bottom: 0, child: OnlineDot(online: d.online)),
+                        ]),
+                        title: Text(d.name),
+                        subtitle: Text(d.online ? '접속 중' : '꺼져 있음 — 켜지면 받습니다'),
+                        trailing: d.isFavorite ? const Icon(Icons.star, color: Colors.amber) : const Icon(Icons.send),
+                        onTap: () => _send(d),
+                      ),
                     ),
                   ),
               ] else

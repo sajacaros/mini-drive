@@ -31,6 +31,12 @@ class FakeInbox {
     _stream?.flush();
   }
 
+  /// 기기 목록이 바뀌었다고 알린다.
+  void devicesChanged() {
+    _stream?.write('data: ${jsonEncode({'type': 'devices'})}\n\n');
+    _stream?.flush();
+  }
+
   /// 서버 쪽에서 스트림을 끊는다(재접속 확인용).
   Future<void> dropStream() async {
     final s = _stream;
@@ -198,6 +204,16 @@ void main() {
     await again.loadHistory();
     expect(again.received.single.name, 'keep.jpg');
     expect(again.received.single.uri, 'content://t/keep.jpg');
+  });
+
+  test('devices 신호가 오면 기기 목록을 다시 읽으라고 알린다', () async {
+    var calls = 0;
+    receiver.onDevicesChanged = () => calls++;
+    receiver.start();
+    await until(() => receiver.connected);
+    inbox.devicesChanged();
+    await until(() => calls == 1);
+    expect(inbox.acked, isEmpty, reason: 'devices 는 받을 것이 아니다');
   });
 
   test('stop 하면 끊긴다', () async {
