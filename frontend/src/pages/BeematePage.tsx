@@ -30,6 +30,7 @@ import {
 import { extractErrorMessage } from "@/api/client";
 import { FavoriteStar } from "@/components/FavoriteStar";
 import { PageHeader } from "@/components/PageHeader";
+import { withBase } from "@/lib/basePath";
 import { useToast } from "@/components/Toast";
 import { InboxIcon } from "@/components/icons";
 import {
@@ -386,6 +387,13 @@ export function BeematePage() {
           </h1>
           <p className="mt-0.5 text-sm text-muted">
             폰에서 보낸 사진은 클립보드로, 파일은 폴더로 받습니다. 이 탭을 열어 두세요.
+          </p>
+          <p className="mt-0.5 text-sm text-muted">
+            폰 앱:{" "}
+            <a className="text-accent underline" href={withBase("/downloads/beemate.apk")} download>
+              Android 앱 받기
+            </a>{" "}
+            (폰 브라우저로 이 페이지를 열어 받으세요)
           </p>
         </PageHeader>
       </div>
