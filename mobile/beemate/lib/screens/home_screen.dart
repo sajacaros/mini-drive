@@ -8,6 +8,8 @@ import 'package:photo_manager_image_provider/photo_manager_image_provider.dart';
 
 import '../app_state.dart';
 import '../models.dart';
+import '../receiver.dart';
+import 'received_screen.dart';
 import '../widgets.dart';
 
 /// 최근 사진·동영상 그리드 + 오른쪽 벽(보낼 기기). 길게 눌러 벽의 기기로 끌어다 놓으면 보낸다(spec 「폰 앱」 A).
@@ -31,6 +33,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   final Set<String> _selected = {};
   final _scroll = ScrollController();
   bool _dragging = false;
+  StreamSubscription<Received>? _arrivalSub;
 
   @override
   void initState() {
@@ -43,7 +46,25 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _arrivalSub ??= AppScope.of(context).receiver.arrivals.listen(_onArrival);
+  }
+
+  /// 받으면 알리고, 사진·동영상이면 그리드 맨 앞에 보이게 다시 읽는다.
+  void _onArrival(Received r) {
+    if (!mounted) return;
+    HapticFeedback.mediumImpact();
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text('${r.from != null ? '${r.from} 에서 ' : ''}"${r.name}" 받음 — ${r.isMedia ? '갤러리' : '다운로드'} BeeMate'),
+      action: SnackBarAction(label: '열기', onPressed: () => openItem(context, r)),
+    ));
+    if (r.isMedia && (_permission?.hasAccess ?? false)) _reload();
+  }
+
+  @override
   void dispose() {
+    _arrivalSub?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _scroll.dispose();
     super.dispose();
@@ -148,11 +169,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final app = AppScope.of(context);
     return Scaffold(
       appBar: AppBar(
-        title: _selected.isEmpty ? const Text('BeeMate') : Text('${_selected.length}개 선택'),
+        title: _selected.isEmpty ? const _Title() : Text('${_selected.length}개 선택'),
         leading: _selected.isEmpty
             ? null
             : IconButton(icon: const Icon(Icons.close), onPressed: () => setState(_selected.clear)),
         actions: [
+          const _InboxButton(),
           IconButton(icon: const Icon(Icons.refresh), tooltip: '새로 고침', onPressed: () {
             app.targets.refresh();
             if (_permission?.hasAccess ?? false) _reload();
@@ -411,6 +433,62 @@ class _WallSlot extends StatelessWidget {
           ),
         );
       },
+    );
+  }
+}
+
+/// 제목 + 받기 상태(켜짐이면 다른 기기의 "보낼 곳" 에 이 폰이 보인다). 받는 중이면 진행률.
+class _Title extends StatelessWidget {
+  const _Title();
+
+  @override
+  Widget build(BuildContext context) {
+    final receiver = AppScope.of(context).receiver;
+    return ListenableBuilder(
+      listenable: receiver,
+      builder: (context, _) {
+        final small = Theme.of(context).textTheme.labelSmall;
+        final receiving = receiver.receiving;
+        return Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+          const Text('BeeMate'),
+          Row(mainAxisSize: MainAxisSize.min, children: [
+            OnlineDot(online: receiver.connected),
+            const SizedBox(width: 4),
+            Flexible(
+              child: Text(
+                receiving != null
+                    ? '받는 중 · $receiving (${formatBytes(receiver.receivingDone)}/${formatBytes(receiver.receivingTotal)})'
+                    : receiver.connected
+                        ? '받기 켜짐'
+                        : '받기 연결 중…',
+                style: small,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ]),
+        ]);
+      },
+    );
+  }
+}
+
+class _InboxButton extends StatelessWidget {
+  const _InboxButton();
+
+  @override
+  Widget build(BuildContext context) {
+    final receiver = AppScope.of(context).receiver;
+    return ListenableBuilder(
+      listenable: receiver,
+      builder: (context, _) => IconButton(
+        tooltip: '받은 항목',
+        icon: Badge(
+          isLabelVisible: receiver.unseen > 0,
+          label: Text('${receiver.unseen}'),
+          child: const Icon(Icons.inbox),
+        ),
+        onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const ReceivedScreen())),
+      ),
     );
   }
 }

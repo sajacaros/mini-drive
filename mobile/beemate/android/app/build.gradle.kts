@@ -15,7 +15,7 @@ val keyProps = Properties().apply {
 
 android {
     namespace = "io.github.sajacaros.beemate"
-    compileSdk = 37 // receive_sharing_intent 1.9 가 37 이상을 요구한다
+    compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
 
     compileOptions {

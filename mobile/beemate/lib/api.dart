@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
 import 'package:dio/dio.dart';
 
@@ -157,6 +159,70 @@ class Api {
         .map((e) => Device.fromJson(e as Map<String, dynamic>))
         .where((d) => d.id != session.deviceId)
         .toList();
+  }
+
+  // --- 받기 (이 폰이 받는 쪽) --------------------------------------------------
+
+  /// 이 폰의 이벤트 스트림(SSE). 붙는 순간 서버가 기기를 찾거나 만들고, 이 폰이 "켜짐" 이 된다.
+  /// `data:` 줄의 JSON 만 내보낸다(`hello`·`pending`). 끊기면 스트림이 끝난다 — 다시 붙는 것은 부르는 쪽 몫.
+  Stream<Map<String, dynamic>> events({required String name, CancelToken? cancel}) async* {
+    final res = await _authed((h) => _dio.get(
+          '${session.apiBase}/beemate/events',
+          queryParameters: {'client_id': session.clientId, 'name': name, 'platform': 'android'},
+          options: Options(
+            headers: {...h, 'Accept': 'text/event-stream'},
+            responseType: ResponseType.stream,
+            receiveTimeout: Duration.zero, // 서버 keepalive 30초 — 스트림은 끝없이 받는다
+          ),
+          cancelToken: cancel,
+        ));
+    if (res.statusCode != 200) {
+      final body = res.data;
+      if (body is ResponseBody) await body.stream.drain<void>();
+      throw ApiException('받기 연결에 실패했습니다 (${res.statusCode})', status: res.statusCode);
+    }
+    final body = res.data as ResponseBody;
+    final lines = body.stream.cast<List<int>>().transform(utf8.decoder).transform(const LineSplitter());
+    await for (final line in lines) {
+      if (!line.startsWith('data:')) continue; // 빈 줄·": ping" 주석
+      try {
+        final event = jsonDecode(line.substring(5).trim());
+        if (event is Map<String, dynamic>) yield event;
+      } catch (_) {}
+    }
+  }
+
+  /// 이 폰으로 온, 아직 안 받은 전송.
+  Future<List<Transfer>> pendingTransfers() async {
+    final me = session.deviceId;
+    if (me == null) return [];
+    final res = await _authed((h) => _dio.get('${session.apiBase}/beemate/transfers',
+        queryParameters: {'device_id': me}, options: Options(headers: h)));
+    if (res.statusCode != 200) throw _error(res, fallback: '받을 목록을 불러오지 못했습니다.');
+    return (res.data as List).map((e) => Transfer.fromJson(e as Map<String, dynamic>)).toList();
+  }
+
+  /// 내려받아 savePath 에 쓴다(게이트웨이 스트리밍).
+  Future<void> downloadTransfer(int id, String savePath, {void Function(int, int)? onProgress}) async {
+    final res = await _authed((h) => _dio.download(
+          '${session.apiBase}/beemate/transfers/$id/content',
+          savePath,
+          options: Options(headers: h, receiveTimeout: const Duration(minutes: 5)),
+          onReceiveProgress: onProgress,
+          deleteOnError: true,
+        ));
+    if (res.statusCode != 200) {
+      try {
+        File(savePath).deleteSync();
+      } catch (_) {}
+      throw ApiException('받지 못했습니다 (${res.statusCode})', status: res.statusCode);
+    }
+  }
+
+  /// 받음 확인 = 서버에서 지운다.
+  Future<void> ackTransfer(int id) async {
+    final res = await _authed((h) => _dio.delete('${session.apiBase}/beemate/transfers/$id', options: Options(headers: h)));
+    if (res.statusCode != 204 && res.statusCode != 404) throw _error(res, fallback: '받음 확인을 보내지 못했습니다.');
   }
 
   Future<void> sendFile({

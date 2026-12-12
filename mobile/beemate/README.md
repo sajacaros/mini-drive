@@ -1,6 +1,6 @@
 # BeeMate — 안드로이드 앱
 
-폰에서 내 PC 로 사진·파일을 바로 보내는 앱. 설계는 `spec/beemate.md`(「폰 앱 — 3단계」), 받는 쪽은 드라이브 웹의
+폰에서 내 PC·다른 폰으로 사진·파일을 바로 보내고, 앱이 켜져 있으면 받기도 하는 앱. 설계는 `spec/beemate.md`(「폰 앱 — 3단계」), 받는 쪽은 드라이브 웹의
 `/beemate` 탭이다.
 
 ## 쓰는 법
@@ -15,6 +15,10 @@
    - **고르고 보내기**: 눌러서 여러 개 고르고 벽의 기기를 누르거나 왼쪽 아래 "N개 보내기".
    - **공유 메뉴**: 다른 앱(갤러리·파일·카톡…)에서 공유 → BeeMate → 기기. 사진이 아닌 파일도 된다.
 
+6. 받기: 앱이 켜져 있으면 제목 아래 "받기 켜짐" — 다른 기기의 보낼 곳에 이 폰이 나온다. 받은 사진·동영상은 갤러리
+   `BeeMate` 앨범(Pictures·Movies/BeeMate), 그 밖은 `Download/BeeMate`. 위의 받은 항목 아이콘에서 다시 열 수 있다.
+   앱이 꺼져 있는 동안 온 것은 서버가 24시간 두었다가 다음에 켤 때 받는다.
+
 업데이트는 새 APK 를 받아 덮어 설치한다(로그인 유지).
 
 ## 구조
@@ -26,7 +30,9 @@
 | `lib/uploads.dart` | 보내기 줄(동시 2개, 진행률, 다시 보내기·취소) |
 | `lib/app_state.dart` | 보낼 곳 목록(15초마다 — 서버 켜짐 TTL 75초), 기기 등록 |
 | `lib/screens/home_screen.dart` | 최근 미디어 그리드 + 오른쪽 벽(`DragTarget`) |
-| `lib/screens/share_screen.dart` | 공유 메뉴로 들어온 파일 (`receive_sharing_intent`) |
+| `lib/receiver.dart` | 받기 — 이벤트 스트림·밀린 목록 당기기·내려받아 저장·받음 확인·받은 항목 기록 |
+| `lib/screens/share_screen.dart`, `received_screen.dart` | 공유 메뉴로 들어온 파일 / 받은 항목 |
+| `android/.../MainActivity.kt` | 채널 `beemate/media`: 공유 파일을 캐시로 복사(`takeShared`), 받은 파일을 MediaStore 에 저장(`save`)·열기(`open`) |
 
 ## 개발
 
@@ -39,8 +45,8 @@ cd mobile/beemate
 디버그 빌드만 평문 HTTP 를 허용한다(`android/app/src/debug/AndroidManifest.xml`) — 에뮬레이터에서 로컬 격리
 스택에 붙을 때 로그인 화면의 서버 주소를 `http://10.0.2.2:7410` 으로. 릴리스는 https 만.
 
-`receive_sharing_intent` 1.9 가 compileSdk 37 을 요구해 `android/app/build.gradle.kts` 에서 37 로 올렸다
-(SDK 의 `platforms/android-37.0` 필요).
+두 대로 주고받기 시연: AVD 두 개(`-port 5554`, `-port 5556`)에 디버그 APK 를 깔고 같은 계정으로 로그인, 기기 이름은
+PC 기기 관리(또는 `PATCH /api/beemate/devices/{id}`)로 구분. `adb -s <기기> shell input motionevent DOWN/MOVE/UP` 으로 끌기.
 
 ## 서명 키와 배포
 
