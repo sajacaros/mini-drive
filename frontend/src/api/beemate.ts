@@ -70,8 +70,11 @@ export async function fetchContent(id: number): Promise<Blob> {
   return data;
 }
 
-/** SSE 프레임 — 내용은 싣지 않는다. hello 로 내 기기 id 를 알고, pending 이면 목록을 당긴다. */
-export type BeemateSignal = { type: "hello"; device_id: number } | { type: "pending" };
+/**
+ * SSE 프레임 — 내용은 싣지 않는다. hello 로 내 기기 id 를 알고, pending 이면 받을 목록을 당기고,
+ * devices 면 기기 목록(접속 여부 포함)이 바뀐 것이라 다시 읽는다.
+ */
+export type BeemateSignal = { type: "hello"; device_id: number } | { type: "pending" } | { type: "devices" };
 
 /** 받음 확인 = 서버에서 삭제. */
 export async function ackTransfer(id: number): Promise<void> {
@@ -82,6 +85,8 @@ export async function sendFile(
   file: File,
   toDeviceId: number,
   fromDeviceId?: number | null,
+  onProgress?: (sent: number, total: number) => void,
+  signal?: AbortSignal,
 ): Promise<BeemateTransfer> {
   const form = new FormData();
   form.append("file", file);
@@ -89,6 +94,8 @@ export async function sendFile(
   if (fromDeviceId != null) form.append("from_device_id", String(fromDeviceId));
   const { data } = await apiClient.post<BeemateTransfer>("/beemate/transfers", form, {
     headers: { "Content-Type": "multipart/form-data" },
+    onUploadProgress: (e) => onProgress?.(e.loaded, e.total ?? file.size),
+    signal,
   });
   return data;
 }

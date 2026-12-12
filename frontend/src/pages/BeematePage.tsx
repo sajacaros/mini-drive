@@ -28,6 +28,7 @@ import {
   updateDevice,
 } from "@/api/beemate";
 import { extractErrorMessage } from "@/api/client";
+import { BeemateSender } from "@/components/BeemateSender";
 import { FavoriteStar } from "@/components/FavoriteStar";
 import { PageHeader } from "@/components/PageHeader";
 import { withBase } from "@/lib/basePath";
@@ -66,6 +67,7 @@ interface LogItem {
 type ReceiverState = "connecting" | "active" | "other-tab" | { error: string };
 
 const PLATFORM_LABEL: Record<string, string> = { android: "안드로이드", ios: "iPhone", web: "PC" };
+// 기기 목록은 스트림의 devices 신호로 실시간 갱신한다. 이 주기는 신호를 놓쳤을 때를 위한 안전망.
 const DEVICES_REFRESH_MS = 30_000;
 const LOG_LIMIT = 50;
 const DOWNLOADS = "다운로드 폴더";
@@ -278,6 +280,8 @@ export function BeematePage() {
               void pull(signal.device_id);
             } else if (signal.type === "pending" && myId != null) {
               void pull(myId);
+            } else if (signal.type === "devices") {
+              void refreshDevices(); // 다른 기기 접속·끊김·이름 바꾸기 — 서버가 바로 알려 준다
             }
           },
           onFatal: (_status, detail) => {
@@ -386,7 +390,7 @@ export function BeematePage() {
             BeeMate
           </h1>
           <p className="mt-0.5 text-sm text-muted">
-            폰에서 보낸 사진은 클립보드로, 파일은 폴더로 받습니다. 이 탭을 열어 두세요.
+            내 기기끼리 주고받습니다. 받은 사진은 클립보드로, 파일은 폴더로. 이 탭을 열어 두면 다른 기기에서 보낼 곳으로 보입니다.
           </p>
           <p className="mt-0.5 text-sm text-muted">
             폰 앱:{" "}
@@ -470,11 +474,13 @@ export function BeematePage() {
             </div>
           </section>
 
+          <BeemateSender devices={devices} selfId={deviceId} />
+
           <section className="card p-0">
             <h2 className="border-b border-token px-4 py-2 text-sm font-semibold">받은 항목</h2>
             {log.length === 0 ? (
               <p className="px-4 py-6 text-center text-sm text-muted">
-                아직 받은 것이 없습니다. 폰에서 보내면 여기에 나타납니다.
+                아직 받은 것이 없습니다. 다른 기기에서 이 브라우저로 보내면 여기에 나타납니다.
               </p>
             ) : (
               <ul className="divide-token">
@@ -504,7 +510,7 @@ export function BeematePage() {
             <div className="border-b border-token px-4 py-2">
               <h2 className="text-sm font-semibold">기기 관리</h2>
               <p className="text-xs text-muted">
-                폰의 보낼 곳 목록에는 ★ 기기(꺼져 있어도)와 지금 켜진 기기만 나옵니다. ★ 가 아닌
+                보낼 곳 목록에는 ★ 기기(꺼져 있어도)와 지금 접속 중인 기기만 나옵니다. ★ 가 아닌
                 기기는 30일 동안 접속이 없으면 자동으로 지워집니다.
               </p>
             </div>
