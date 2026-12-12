@@ -69,7 +69,12 @@ func (rp *Replicator) replicate(ctx context.Context, st *store.Store, info store
 	}
 	defer b.Close()
 	url := fmt.Sprintf("%s/blobs/%s?group=%d", strings.TrimRight(base, "/"), info.ID, info.Group)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, b.Range(0, b.Size))
+	var body io.Reader = b.Range(0, b.Size)
+	if b.Size == 0 {
+		// 길이 0 에 본문이 nil 이 아니면 net/http 는 길이를 모르는 것으로 보고 chunked 로 보낸다(사본 노드는 411)
+		body = http.NoBody
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, body)
 	if err != nil {
 		return err
 	}

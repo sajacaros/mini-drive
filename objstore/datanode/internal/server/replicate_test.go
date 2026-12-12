@@ -69,6 +69,25 @@ func TestPrimaryReplicatesToSecondaries(t *testing.T) {
 	}
 }
 
+// 빈 객체(0 바이트)도 사본까지 써져야 한다 — 전에는 사본 요청이 chunked 로 나가 411 로 실패했다.
+func TestPrimaryReplicatesEmptyBlob(t *testing.T) {
+	primary, a, b := startNode(t), startNode(t), startNode(t)
+	res := do(t, "PUT", primary.srv.URL+"/blobs?group=5", []byte{},
+		map[string]string{ReplicasHeader: a.srv.URL + ", " + b.srv.URL})
+	if res.StatusCode != http.StatusCreated {
+		msg, _ := io.ReadAll(res.Body)
+		t.Fatalf("PUT %d %s", res.StatusCode, msg)
+	}
+	var pr putResponse
+	json.NewDecoder(res.Body).Decode(&pr)
+	for _, n := range []node{primary, a, b} {
+		got, status := readBlob(t, n, pr.BlobID)
+		if status != 200 || len(got) != 0 {
+			t.Fatalf("사본 %s: %d (%d 바이트)", n.srv.URL, status, len(got))
+		}
+	}
+}
+
 func TestFailedReplicationRollsBackEverywhere(t *testing.T) {
 	primary, a := startNode(t), startNode(t)
 	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
