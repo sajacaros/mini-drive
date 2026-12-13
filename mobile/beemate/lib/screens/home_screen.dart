@@ -13,8 +13,10 @@ import '../receiver.dart';
 import 'received_screen.dart';
 import '../widgets.dart';
 
-/// 최근 사진·동영상 그리드 + 오른쪽 벽(보낼 기기). 길게 눌러 벽에 끌어다 놓으면 보낼 곳을 골라 보낸다(spec 「폰 앱」 A).
-/// 눌러서 여러 개 고른 뒤 벽의 기기를 누르거나 아래 "보내기" 로도 보낸다.
+/// 탐색기처럼 — 앨범(폴더) 목록 → 앨범 안의 사진·동영상. 그리드·이름 목록을 오간다(앱바 버튼, 기억함).
+/// 처음에는 "최근 항목" 앨범이 열려 있고, 위쪽 경로의 "앨범" 이나 뒤로 가기로 앨범 목록에 간다.
+/// 오른쪽 벽(보낼 기기)에 길게 눌러 끌어다 놓으면 보낼 곳을 골라 보낸다(spec 「폰 앱」 A).
+/// 눌러서 여러 개 고른 뒤 벽의 기기를 누르거나 아래 "보내기" 로도 보낸다. 고른 것은 앨범을 오가도 남는다.
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
 
@@ -24,14 +26,21 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   static const _pageSize = 90;
+  /// 왼쪽 아래 버튼(찍어서 보내기·N개 보내기)이 마지막 줄을 가리지 않게
+  static const _fabSpace = 88.0;
 
   PermissionState? _permission;
-  AssetPathEntity? _all;
+  /// 앨범 목록(첫째가 "최근 항목"). 각 앨범의 개수·표지는 처음 그릴 때 한 번 읽어 둔다.
+  List<AssetPathEntity> _albums = [];
+  final Map<String, Future<(int, AssetEntity?)>> _albumInfo = {};
+  /// 지금 연 앨범. null 이면 앨범 목록.
+  AssetPathEntity? _album;
   final List<AssetEntity> _assets = [];
   int _page = 0;
   bool _hasMore = true;
   bool _loadingPage = false;
-  final Set<String> _selected = {};
+  /// 고른 항목 — 앨범을 오가도 남도록 id → 항목.
+  final Map<String, AssetEntity> _selected = {};
   final _scroll = ScrollController();
   bool _dragging = false;
   StreamSubscription<Received>? _arrivalSub;
@@ -84,24 +93,55 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (ps.hasAccess) await _reload();
   }
 
+  /// 앨범 목록을 다시 읽고, 열어 둔 앨범(처음이면 "최근 항목")을 처음부터 다시 읽는다.
   Future<void> _reload() async {
-    final paths = await PhotoManager.getAssetPathList(onlyAll: true, type: RequestType.common);
+    // 앨범 안도 최신순(안드로이드 기본은 앨범마다 제각각이라 오래된 것부터인 경우가 있다)
+    final paths = await PhotoManager.getAssetPathList(
+      type: RequestType.common,
+      filterOption: FilterOptionGroup(orders: [const OrderOption(type: OrderOptionType.createDate, asc: false)]),
+    );
     if (!mounted) return;
+    final firstLoad = _albums.isEmpty && _album == null;
+    final openId = _album?.id;
     setState(() {
-      _all = paths.isEmpty ? null : paths.first;
+      _albums = paths;
+      _albumInfo.clear();
+      if (firstLoad) {
+        _album = paths.isEmpty ? null : paths.first;
+      } else if (openId != null) {
+        // 앨범이 지워졌으면 목록으로
+        _album = paths.where((p) => p.id == openId).firstOrNull;
+      }
+    });
+    await _openAlbum(_album);
+  }
+
+  /// 앨범을 연다(null = 앨범 목록).
+  Future<void> _openAlbum(AssetPathEntity? album) async {
+    setState(() {
+      _album = album;
       _assets.clear();
       _page = 0;
-      _hasMore = _all != null;
+      _hasMore = album != null;
     });
     await _loadMore();
   }
 
+  Future<(int, AssetEntity?)> _infoOf(AssetPathEntity a) => _albumInfo.putIfAbsent(a.id, () async {
+        final count = await a.assetCountAsync;
+        final cover = count == 0 ? null : (await a.getAssetListRange(start: 0, end: 1)).firstOrNull;
+        return (count, cover);
+      });
+
+  static String albumName(AssetPathEntity a) => a.isAll ? '최근 항목' : a.name;
+
   Future<void> _loadMore() async {
-    final all = _all;
-    if (all == null || _loadingPage || !_hasMore) return;
+    final album = _album;
+    if (album == null || _loadingPage || !_hasMore) return;
     _loadingPage = true;
     try {
-      final page = await all.getAssetListPaged(page: _page, size: _pageSize);
+      final page = await album.getAssetListPaged(page: _page, size: _pageSize);
+      if (!mounted || _album?.id != album.id) return; // 그 사이 다른 앨범을 열었다
       if (!mounted) return;
       setState(() {
         _assets.addAll(page);
@@ -113,8 +153,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
-  List<AssetEntity> _dragPayload(AssetEntity a) =>
-      _selected.contains(a.id) ? _assets.where((x) => _selected.contains(x.id)).toList() : [a];
+  List<AssetEntity> _dragPayload(AssetEntity a) => _selected.containsKey(a.id) ? _selected.values.toList() : [a];
+
+  void _toggle(AssetEntity a) => setState(() => _selected.containsKey(a.id) ? _selected.remove(a.id) : _selected[a.id] = a);
 
   Future<void> _send(List<AssetEntity> assets, Device target) async {
     final app = AppScope.of(context);
@@ -137,7 +178,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
     HapticFeedback.mediumImpact();
     app.uploads.enqueue(files, target);
-    if (mounted) setState(_selected.clear);
+    // 보낸 것만 고르기에서 뺀다 — 고르지 않은 한 장을 끌어 보냈으면 고른 것은 그대로 남는다
+    if (mounted) setState(() => _selected.removeWhere((id, _) => assets.any((a) => a.id == id)));
   }
 
   /// 찍어서 바로 보내기 — 찍은 사진은 갤러리(Pictures/BeeMate)에도 남기고, 보낼 곳을 고르면 보낸다.
@@ -183,7 +225,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Future<void> _sendSelected() async {
     final target = await pickTarget(context);
     if (target == null || !mounted) return;
-    await _send(_assets.where((a) => _selected.contains(a.id)).toList(), target);
+    await _send(_selected.values.toList(), target);
   }
 
   Future<void> _menu(String action) async {
@@ -215,6 +257,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             ? null
             : IconButton(icon: const Icon(Icons.close), onPressed: () => setState(_selected.clear)),
         actions: [
+          IconButton(
+            icon: Icon(app.session.listView ? Icons.grid_view : Icons.view_list),
+            tooltip: app.session.listView ? '그리드로 보기' : '목록으로 보기',
+            onPressed: () async {
+              await app.session.saveListView(!app.session.listView);
+              if (mounted) setState(() {});
+            },
+          ),
           const _InboxButton(),
           IconButton(icon: const Icon(Icons.refresh), tooltip: '새로 고침', onPressed: () {
             app.targets.refresh();
@@ -231,12 +281,29 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       ),
       body: Row(
         children: [
-          Expanded(child: _grid()),
+          Expanded(
+            child: PopScope(
+              // 앨범 안에서 뒤로 가기 = 앨범 목록(탐색기의 상위 폴더). 고른 것이 있으면 먼저 고르기를 푼다.
+              canPop: _album == null && _selected.isEmpty,
+              onPopInvokedWithResult: (didPop, _) {
+                if (didPop) return;
+                if (_selected.isNotEmpty) {
+                  setState(_selected.clear);
+                } else {
+                  _openAlbum(null);
+                }
+              },
+              child: Column(children: [
+                if (_permission?.hasAccess ?? false) _pathBar(),
+                Expanded(child: _browser(app.session.listView)),
+              ]),
+            ),
+          ),
           _DeviceWall(
             highlight: _dragging,
             selectedCount: _selected.length,
             onDrop: _dropOnWall,
-            onTapSend: (d) => _send(_assets.where((a) => _selected.contains(a.id)).toList(), d),
+            onTapSend: (d) => _send(_selected.values.toList(), d),
           ),
         ],
       ),
@@ -258,7 +325,41 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     );
   }
 
-  Widget _grid() {
+  /// 경로 — "앨범 › 최근 항목 (123)". "앨범" 을 누르면 앨범 목록.
+  Widget _pathBar() {
+    final theme = Theme.of(context);
+    final album = _album;
+    return Material(
+      color: theme.colorScheme.surface,
+      child: SizedBox(
+        height: 40,
+        child: Row(children: [
+          const SizedBox(width: 4),
+          TextButton.icon(
+            onPressed: album == null ? null : () => _openAlbum(null),
+            icon: const Icon(Icons.photo_library_outlined, size: 18),
+            label: const Text('앨범'),
+          ),
+          if (album != null) ...[
+            const Icon(Icons.chevron_right, size: 18),
+            const SizedBox(width: 4),
+            Flexible(
+              child: FutureBuilder<(int, AssetEntity?)>(
+                future: _infoOf(album),
+                builder: (_, snap) => Text(
+                  '${albumName(album)}${snap.hasData ? ' (${snap.data!.$1})' : ''}',
+                  style: theme.textTheme.titleSmall,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ),
+          ],
+        ]),
+      ),
+    );
+  }
+
+  Widget _browser(bool list) {
     final ps = _permission;
     if (ps == null) return const Center(child: CircularProgressIndicator());
     if (!ps.hasAccess) {
@@ -277,31 +378,167 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         ),
       );
     }
+    if (_album == null) return list ? _albumList() : _albumGrid();
     if (_assets.isEmpty) {
       return Center(child: _hasMore ? const CircularProgressIndicator() : const Text('사진·동영상이 없습니다.'));
     }
+    return list ? _assetList() : _assetGrid();
+  }
+
+  // --- 앨범 목록 -------------------------------------------------------------------
+
+  Widget _albumGrid() {
+    if (_albums.isEmpty) return const Center(child: Text('앨범이 없습니다.'));
     return GridView.builder(
-      controller: _scroll,
-      padding: const EdgeInsets.all(2),
-      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 3, mainAxisSpacing: 2, crossAxisSpacing: 2),
-      itemCount: _assets.length,
+      key: const PageStorageKey('albums-grid'),
+      padding: const EdgeInsets.fromLTRB(8, 8, 8, _fabSpace),
+      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: 2, mainAxisSpacing: 8, crossAxisSpacing: 8, childAspectRatio: 0.82),
+      itemCount: _albums.length,
       itemBuilder: (context, i) {
-        final a = _assets[i];
-        final selected = _selected.contains(a.id);
-        final tile = _Thumb(asset: a, selected: selected);
-        return LongPressDraggable<List<AssetEntity>>(
-          data: _dragPayload(a),
-          hapticFeedbackOnStart: true,
-          onDragStarted: () => setState(() => _dragging = true),
-          onDragEnd: (_) => setState(() => _dragging = false),
-          feedback: _DragFeedback(asset: a, count: _dragPayload(a).length),
-          childWhenDragging: Opacity(opacity: 0.4, child: tile),
-          child: GestureDetector(
-            onTap: () => setState(() => selected ? _selected.remove(a.id) : _selected.add(a.id)),
-            child: tile,
+        final a = _albums[i];
+        return InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: () => _openAlbum(a),
+          child: FutureBuilder<(int, AssetEntity?)>(
+            future: _infoOf(a),
+            builder: (context, snap) => Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Expanded(
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(12),
+                  child: SizedBox.expand(child: _Cover(asset: snap.data?.$2)),
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(albumName(a), maxLines: 1, overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.titleSmall),
+              Text(snap.hasData ? '${snap.data!.$1}개' : ' ', style: Theme.of(context).textTheme.bodySmall),
+            ]),
           ),
         );
       },
+    );
+  }
+
+  Widget _albumList() {
+    if (_albums.isEmpty) return const Center(child: Text('앨범이 없습니다.'));
+    return ListView.builder(
+      key: const PageStorageKey('albums-list'),
+      padding: const EdgeInsets.only(bottom: _fabSpace),
+      itemCount: _albums.length,
+      itemBuilder: (context, i) {
+        final a = _albums[i];
+        return FutureBuilder<(int, AssetEntity?)>(
+          future: _infoOf(a),
+          builder: (context, snap) => ListTile(
+            leading: ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: SizedBox(width: 48, height: 48, child: _Cover(asset: snap.data?.$2)),
+            ),
+            title: Text(albumName(a), maxLines: 1, overflow: TextOverflow.ellipsis),
+            subtitle: Text(snap.hasData ? '${snap.data!.$1}개' : ''),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => _openAlbum(a),
+          ),
+        );
+      },
+    );
+  }
+
+  // --- 앨범 안 -------------------------------------------------------------------
+
+  /// 길게 눌러 끌기 + 눌러서 고르기 — 그리드 칸과 목록 줄이 같이 쓴다.
+  Widget _draggable(AssetEntity a, Widget child) => LongPressDraggable<List<AssetEntity>>(
+        data: _dragPayload(a),
+        hapticFeedbackOnStart: true,
+        onDragStarted: () => setState(() => _dragging = true),
+        onDragEnd: (_) => setState(() => _dragging = false),
+        feedback: _DragFeedback(asset: a, count: _dragPayload(a).length),
+        childWhenDragging: Opacity(opacity: 0.4, child: child),
+        // 목록 줄의 빈 곳을 눌러도 고르게
+        child: GestureDetector(behavior: HitTestBehavior.opaque, onTap: () => _toggle(a), child: child),
+      );
+
+  Widget _assetGrid() => GridView.builder(
+        key: PageStorageKey('grid-${_album!.id}'),
+        controller: _scroll,
+        padding: const EdgeInsets.fromLTRB(2, 2, 2, _fabSpace),
+        gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 3, mainAxisSpacing: 2, crossAxisSpacing: 2),
+        itemCount: _assets.length,
+        itemBuilder: (context, i) {
+          final a = _assets[i];
+          return _draggable(a, _Thumb(asset: a, selected: _selected.containsKey(a.id)));
+        },
+      );
+
+  Widget _assetList() => ListView.builder(
+        key: PageStorageKey('list-${_album!.id}'),
+        controller: _scroll,
+        padding: const EdgeInsets.only(bottom: _fabSpace),
+        itemExtent: 68,
+        itemCount: _assets.length,
+        itemBuilder: (context, i) {
+          final a = _assets[i];
+          return _draggable(a, _AssetRow(asset: a, selected: _selected.containsKey(a.id)));
+        },
+      );
+}
+
+/// 앨범 표지 — 첫 항목의 썸네일, 없으면 폴더 아이콘.
+class _Cover extends StatelessWidget {
+  const _Cover({required this.asset});
+
+  final AssetEntity? asset;
+
+  @override
+  Widget build(BuildContext context) {
+    final a = asset;
+    final bg = Theme.of(context).colorScheme.surfaceContainerHighest;
+    if (a == null) return ColoredBox(color: bg, child: const Icon(Icons.folder_outlined, size: 32));
+    return AssetEntityImage(
+      a,
+      isOriginal: false,
+      thumbnailSize: const ThumbnailSize.square(240),
+      fit: BoxFit.cover,
+      errorBuilder: (_, _, _) => ColoredBox(color: bg, child: const Icon(Icons.folder_outlined)),
+    );
+  }
+}
+
+/// 이름 목록의 한 줄 — 썸네일, 이름, 날짜 · 크기(가로×세로) 또는 길이.
+class _AssetRow extends StatelessWidget {
+  const _AssetRow({required this.asset, required this.selected});
+
+  final AssetEntity asset;
+  final bool selected;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final d = asset.createDateTime;
+    String two(int n) => n.toString().padLeft(2, '0');
+    final date = '${d.year}.${two(d.month)}.${two(d.day)} ${two(d.hour)}:${two(d.minute)}';
+    final detail = asset.type == AssetType.video
+        ? _Thumb._duration(asset.videoDuration)
+        : '${asset.width}×${asset.height}';
+    return Material(
+      color: selected ? scheme.primaryContainer : Colors.transparent,
+      child: Row(children: [
+        const SizedBox(width: 8),
+        ClipRRect(
+          borderRadius: BorderRadius.circular(6),
+          child: SizedBox(width: 52, height: 52, child: _Thumb(asset: asset, selected: false)),
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Column(mainAxisAlignment: MainAxisAlignment.center, crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(asset.title ?? '', maxLines: 1, overflow: TextOverflow.ellipsis),
+            const SizedBox(height: 2),
+            Text('$date · $detail', style: Theme.of(context).textTheme.bodySmall),
+          ]),
+        ),
+        if (selected) Padding(padding: const EdgeInsets.only(right: 12), child: Icon(Icons.check_circle, color: scheme.primary)),
+      ]),
     );
   }
 }
