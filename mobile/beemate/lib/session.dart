@@ -21,6 +21,8 @@ class Session extends ChangeNotifier {
   late String clientId;
   int? deviceId;
   bool loaded = false;
+  /// 보기 방식 — 그리드(기본) 또는 이름 목록. 이 설치에만 남는다.
+  bool listView = false;
 
   bool get signedIn => refreshToken != null;
   String get apiBase => '$server/api';
@@ -32,6 +34,7 @@ class Session extends ChangeNotifier {
     accessToken = all['access'];
     refreshToken = all['refresh'];
     deviceId = int.tryParse(all['device_id'] ?? '');
+    listView = all['view'] == 'list';
     clientId = all['client_id'] ?? '';
     if (clientId.isEmpty) {
       clientId = const Uuid().v4();
@@ -80,6 +83,11 @@ class Session extends ChangeNotifier {
   Future<void> saveDeviceId(int id) async {
     deviceId = id;
     await _storage.write(key: 'device_id', value: '$id');
+  }
+
+  Future<void> saveListView(bool list) async {
+    listView = list;
+    await _storage.write(key: 'view', value: list ? 'list' : 'grid');
   }
 
   /// 토큰만 지운다. 서버 주소·이메일·clientId 는 남겨 다음 로그인을 편하게 한다.
