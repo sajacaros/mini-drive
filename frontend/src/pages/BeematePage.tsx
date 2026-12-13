@@ -36,7 +36,6 @@ export function BeematePage() {
     forgetFolder: onForgetFolder,
     notifPerm,
     askNotification: onAskNotification,
-    finishClipboard,
   } = useBeemateReceiver();
   const [editing, setEditing] = useState<{ id: number; name: string } | null>(null);
 
@@ -98,7 +97,7 @@ export function BeematePage() {
             BeeMate
           </h1>
           <p className="mt-0.5 text-sm text-muted">
-            내 기기끼리 주고받습니다. 받은 사진은 클립보드로, 파일은 폴더로. 드라이브에 로그인한 탭이 열려 있으면 어느 화면에 있든 다른 기기의 보낼 곳에 보이고 받습니다.
+            내 기기끼리 주고받습니다. 받은 사진·파일은 다운로드 폴더(또는 지정한 폴더)에 저장합니다. 드라이브에 로그인한 탭이 열려 있으면 어느 화면에 있든 다른 기기의 보낼 곳에 보이고 받습니다.
           </p>
           <p className="mt-0.5 text-sm text-muted">
             폰 앱:{" "}
@@ -197,16 +196,11 @@ export function BeematePage() {
                     <div className="min-w-0 flex-1">
                       <div className="truncate font-medium">{it.name}</div>
                       <div
-                        className={`text-xs ${it.status === "error" ? "text-danger" : it.status === "waiting-focus" ? "text-warning" : "text-muted"}`}
+                        className={`text-xs ${it.status === "error" ? "text-danger" : "text-muted"}`}
                       >
                         {formatBytes(it.size)} · {it.note}
                       </div>
                     </div>
-                    {it.status === "waiting-focus" && (
-                      <button className="btn btn-primary" onClick={() => void finishClipboard()}>
-                        지금 복사
-                      </button>
-                    )}
                     <span className="shrink-0 text-xs text-muted">{formatDateTime(it.at)}</span>
                   </li>
                 ))}

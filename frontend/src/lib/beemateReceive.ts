@@ -1,10 +1,8 @@
 /**
- * BeeMate PC 수신 — 클립보드 쓰기, 저장 폴더(File System Access API), 기기 id 보관.
+ * BeeMate PC 수신 — 저장 폴더(File System Access API), 기기 id 보관.
  * spec/beemate.md 「PC 수신 화면」.
  *
  * 브라우저 제약이 설계를 정한다.
- *  - 클립보드 이미지: Chrome 은 `image/png` 만 받는다 → 다른 형식은 캔버스로 PNG 변환.
- *    그리고 **문서에 포커스가 있을 때만** 쓸 수 있다 → 호출부가 포커스를 기다렸다 쓴다.
  *  - 폴더 저장: showDirectoryPicker 는 Chrome·Edge 만 있다. 핸들은 IndexedDB 에 둘 수 있지만
  *    권한은 브라우저를 다시 켜면 "prompt" 로 돌아갈 수 있고, 다시 허용은 사용자 제스처가 필요하다.
  *    폴더가 없거나 지원하지 않으면 일반 다운로드(브라우저 다운로드 폴더)로 떨어진다 — 이것이
@@ -65,36 +63,6 @@ export function defaultDeviceName(): string {
             ? "Safari"
             : "브라우저";
   return `${os} · ${browser}`;
-}
-
-// --- 클립보드 -----------------------------------------------------------------
-
-export function isImage(mime: string): boolean {
-  return mime.startsWith("image/") && mime !== "image/svg+xml";
-}
-
-async function toPng(blob: Blob): Promise<Blob> {
-  if (blob.type === "image/png") return blob;
-  const bitmap = await createImageBitmap(blob);
-  try {
-    const canvas = document.createElement("canvas");
-    canvas.width = bitmap.width;
-    canvas.height = bitmap.height;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) throw new Error("캔버스를 만들 수 없습니다.");
-    ctx.drawImage(bitmap, 0, 0);
-    return await new Promise<Blob>((resolve, reject) =>
-      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("PNG 변환 실패"))), "image/png"),
-    );
-  } finally {
-    bitmap.close();
-  }
-}
-
-/** 이미지를 클립보드에 쓴다. 포커스가 없으면 브라우저가 거절하므로 호출부가 먼저 확인한다. */
-export async function copyImageToClipboard(blob: Blob): Promise<void> {
-  const png = await toPng(blob);
-  await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
 }
 
 // --- 저장 폴더 ------------------------------------------------------------------

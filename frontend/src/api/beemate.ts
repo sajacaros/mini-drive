@@ -62,7 +62,7 @@ export async function listPending(deviceId: number): Promise<BeemateTransfer[]> 
   return data;
 }
 
-/** 내용 받기. 게이트웨이가 스트리밍하지만 클립보드·폴더 저장에 Blob 이 필요하다(상한 500 MiB). */
+/** 내용 받기. 게이트웨이가 스트리밍하지만 폴더 저장·다운로드에 Blob 이 필요하다(상한 500 MiB). */
 export async function fetchContent(id: number): Promise<Blob> {
   const { data } = await apiClient.get<Blob>(`/beemate/transfers/${id}/content`, {
     responseType: "blob",

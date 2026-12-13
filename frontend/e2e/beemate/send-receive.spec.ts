@@ -22,7 +22,6 @@ function loginWithoutDevice() {
  */
 async function openPc(browser: Browser, name: string): Promise<Page> {
   const ctx = await browser.newContext({ storageState: loginWithoutDevice() as never });
-  await ctx.grantPermissions(["clipboard-read", "clipboard-write"]);
   const page = await ctx.newPage();
   await page.goto("/beemate");
   await expect(page.getByText("받을 준비 완료")).toBeVisible({ timeout: 20_000 });
@@ -112,6 +111,32 @@ test.describe("BeeMate — 브라우저끼리", () => {
     // BeeMate 화면으로 오면 받은 항목에 남아 있다(같은 탭 상태)
     await pcB.getByRole("link", { name: "BeeMate" }).first().click();
     await expect(pcB.locator("li", { hasText: fileName })).toContainText("저장됨");
+
+    await pcA.context().close();
+    await pcB.context().close();
+  });
+
+  test("사진도 다른 파일처럼 다운로드 폴더에 저장된다", async ({ browser }) => {
+    const stamp = Date.now();
+    const pcA = await openPc(browser, `PC-A-${stamp}`);
+    const pcB = await openPc(browser, `PC-B-${stamp}`);
+
+    // 1x1 PNG
+    const png = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+      "base64",
+    );
+    const fileName = `beemate-photo-${stamp}.png`;
+    const online = pcA.getByRole("radiogroup", { name: "접속 중인 기기" });
+    const toB = online.getByRole("radio", { name: new RegExp(`PC-B-${stamp}`) });
+    await expect(toB).toBeVisible({ timeout: 10_000 });
+    await pcA.getByTestId("beemate-send-input").setInputFiles({ name: fileName, mimeType: "image/png", buffer: png });
+    await toB.click();
+    const download = pcB.waitForEvent("download");
+    await pcA.getByRole("button", { name: new RegExp(`→ PC-B-${stamp} 로 보내기`) }).click();
+
+    expect((await download).suggestedFilename()).toBe(fileName);
+    await expect(pcB.locator("li", { hasText: fileName })).toContainText("저장됨 · 다운로드 폴더", { timeout: 15_000 });
 
     await pcA.context().close();
     await pcB.context().close();
