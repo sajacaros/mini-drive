@@ -1,7 +1,7 @@
 name: beemate
 description: "BeeMate — 폰에서 내 PC 로 파일 보내기 (mini-drive)"
 publish_to: 'none'
-version: 1.3.0+4
+version: 1.3.1+5
 
 environment:
   sdk: ^3.13.4

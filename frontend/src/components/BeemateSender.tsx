@@ -2,7 +2,7 @@
  * BeeMate 보내기 — 이 브라우저에서 내 다른 기기(폰 앱·다른 PC 탭)로 (spec/beemate.md 「PC 에서 보내기」).
  *
  * 파일을 넣는 길: 고르기 버튼, 끌어 놓기, 붙여넣기(Ctrl+V — 캡처한 화면을 바로 폰으로).
- * 보낼 곳은 사용자가 고른다. **지금 접속해 있는 기기**(BeeMate 앱을 켜 둔 폰, BeeMate 탭을 열어 둔 브라우저)를
+ * 보낼 곳은 사용자가 고른다. **지금 접속해 있는 기기**(BeeMate 앱을 켜 둔 폰, 드라이브에 로그인해 둔 브라우저)를
  * 위에 보여 주고, 꺼져 있는 ★ 기기는 아래에 따로 둔다(켜지면 받는다). 숨김·이 브라우저는 뺀다 — 서버의 "보낼 곳"
  * 규칙과 같다. 마지막에 고른 기기를 기억해 다음에 미리 골라 둔다(목록에 있을 때만).
  */
@@ -194,7 +194,7 @@ export function BeemateSender({ devices, selfId }: { devices: BeemateDevice[]; s
           <div className="label mb-1">보낼 곳 — 지금 접속 중</div>
           {online.length === 0 ? (
             <p className="text-sm text-muted">
-              접속 중인 기기가 없습니다. 폰에서 BeeMate 앱을 켜 두거나 다른 PC 에서 이 탭을 열어 두세요.
+              접속 중인 기기가 없습니다. 폰에서 BeeMate 앱을 켜 두거나 다른 PC 에서 드라이브에 로그인해 두세요.
             </p>
           ) : (
             <div className="flex flex-wrap gap-2" role="radiogroup" aria-label="접속 중인 기기">

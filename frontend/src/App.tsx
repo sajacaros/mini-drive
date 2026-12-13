@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { Navigate, Route, Routes } from "react-router-dom";
 
 import { AdminRoute, ProtectedRoute } from "@/components/ProtectedRoute";
+import { BeemateReceiverProvider } from "@/components/BeemateReceiver";
 import { Layout } from "@/components/Layout";
 import { Toaster } from "@/components/Toast";
 import { LoadingState } from "@/components/ui";
@@ -66,8 +67,9 @@ function App() {
     );
   }
 
+  // BeeMate 받기는 로그인한 동안 화면과 상관없이 — 프로바이더가 user 를 보고 켜고 끈다.
   return (
-    <>
+    <BeemateReceiverProvider>
       <Routes>
         {/* 무인증 */}
         <Route path="/login" element={<LoginPage />} />
@@ -125,7 +127,7 @@ function App() {
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
       <Toaster />
-    </>
+    </BeemateReceiverProvider>
   );
 }
 
