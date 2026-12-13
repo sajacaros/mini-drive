@@ -13,8 +13,8 @@ import '../receiver.dart';
 import 'received_screen.dart';
 import '../widgets.dart';
 
-/// 최근 사진·동영상 그리드 + 오른쪽 벽(보낼 기기). 길게 눌러 벽의 기기로 끌어다 놓으면 보낸다(spec 「폰 앱」 A).
-/// 눌러서 여러 개 고른 뒤 기기를 누르거나 아래 "보내기" 로도 보낸다.
+/// 최근 사진·동영상 그리드 + 오른쪽 벽(보낼 기기). 길게 눌러 벽에 끌어다 놓으면 보낼 곳을 골라 보낸다(spec 「폰 앱」 A).
+/// 눌러서 여러 개 고른 뒤 벽의 기기를 누르거나 아래 "보내기" 로도 보낸다.
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
 
@@ -173,6 +173,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     ], target);
   }
 
+  /// 벽에 놓으면 — 어느 기기 칸에 놓였든 보낼 곳을 고르게 한다(잘못 놓아 엉뚱한 기기로 가지 않게).
+  Future<void> _dropOnWall(List<AssetEntity> assets) async {
+    final target = await pickTarget(context, title: '${assets.length}개, 어디로 보낼까요?');
+    if (target == null || !mounted) return;
+    await _send(assets, target);
+  }
+
   Future<void> _sendSelected() async {
     final target = await pickTarget(context);
     if (target == null || !mounted) return;
@@ -228,7 +235,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           _DeviceWall(
             highlight: _dragging,
             selectedCount: _selected.length,
-            onDrop: _send,
+            onDrop: _dropOnWall,
             onTapSend: (d) => _send(_assets.where((a) => _selected.contains(a.id)).toList(), d),
           ),
         ],
@@ -365,7 +372,8 @@ class _DragFeedback extends StatelessWidget {
       );
 }
 
-/// 오른쪽 벽 — 보낼 기기마다 칸 하나. 끌어다 놓거나, 고른 것이 있으면 눌러서 보낸다.
+/// 오른쪽 벽 — 통째로 놓는 곳 하나. 놓으면 보낼 곳을 고른다. 칸에는 보낼 수 있는 기기를 보여 주고,
+/// 고른 것이 있으면 기기 칸을 눌러 바로 보낸다.
 class _DeviceWall extends StatelessWidget {
   const _DeviceWall({
     required this.highlight,
@@ -376,62 +384,12 @@ class _DeviceWall extends StatelessWidget {
 
   final bool highlight;
   final int selectedCount;
-  final void Function(List<AssetEntity>, Device) onDrop;
+  final void Function(List<AssetEntity>) onDrop;
   final void Function(Device) onTapSend;
 
   @override
   Widget build(BuildContext context) {
     final targets = AppScope.of(context).targets;
-    final scheme = Theme.of(context).colorScheme;
-    return AnimatedContainer(
-      duration: const Duration(milliseconds: 150),
-      width: highlight ? 112 : 92,
-      color: highlight ? scheme.primaryContainer : scheme.surfaceContainerHighest,
-      child: ListenableBuilder(
-        listenable: targets,
-        builder: (context, _) {
-          final devices = targets.devices;
-          return Column(children: [
-            Padding(
-              padding: const EdgeInsets.only(top: 8, bottom: 4),
-              child: Text(highlight ? '여기에 놓기' : '보낼 곳', style: Theme.of(context).textTheme.labelSmall),
-            ),
-            if (devices.isEmpty)
-              Expanded(
-                child: targets.loading
-                    ? const Center(child: CircularProgressIndicator())
-                    : SingleChildScrollView(child: NoTargetsHint(compact: true)),
-              )
-            else
-              for (final d in devices)
-                Expanded(
-                  child: _WallSlot(
-                    device: d,
-                    onDrop: (assets) => onDrop(assets, d),
-                    onTap: selectedCount > 0 ? () => onTapSend(d) : null,
-                  ),
-                ),
-            if (targets.error != null && devices.isEmpty)
-              Padding(
-                padding: const EdgeInsets.all(6),
-                child: Text(targets.error!, style: TextStyle(fontSize: 11, color: scheme.error), textAlign: TextAlign.center),
-              ),
-          ]);
-        },
-      ),
-    );
-  }
-}
-
-class _WallSlot extends StatelessWidget {
-  const _WallSlot({required this.device, required this.onDrop, this.onTap});
-
-  final Device device;
-  final void Function(List<AssetEntity>) onDrop;
-  final VoidCallback? onTap;
-
-  @override
-  Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return DragTarget<List<AssetEntity>>(
       onWillAcceptWithDetails: (_) {
@@ -441,40 +399,100 @@ class _WallSlot extends StatelessWidget {
       onAcceptWithDetails: (d) => onDrop(d.data),
       builder: (context, candidates, _) {
         final over = candidates.isNotEmpty;
-        final slot = Padding(
-          padding: const EdgeInsets.fromLTRB(6, 3, 6, 3),
-          child: Material(
-            color: over ? scheme.primary : scheme.surface,
-            borderRadius: BorderRadius.circular(14),
-            child: InkWell(
-              borderRadius: BorderRadius.circular(14),
-              onTap: onTap,
-              child: Padding(
-                padding: const EdgeInsets.all(6),
-                child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-                  Stack(clipBehavior: Clip.none, children: [
-                    Icon(platformIcon(device.platform), size: 30, color: over ? scheme.onPrimary : scheme.onSurface),
-                    Positioned(right: -2, bottom: -2, child: OnlineDot(online: device.online)),
-                    if (device.isFavorite)
-                      const Positioned(right: -8, top: -8, child: Icon(Icons.star, size: 14, color: Colors.amber)),
-                  ]),
-                  const SizedBox(height: 6),
-                  Text(
-                    device.name,
+        return AnimatedContainer(
+          duration: const Duration(milliseconds: 150),
+          width: highlight ? 112 : 92,
+          decoration: BoxDecoration(
+            color: over ? scheme.primary : (highlight ? scheme.primaryContainer : scheme.surfaceContainerHighest),
+          ),
+          child: ListenableBuilder(
+            listenable: targets,
+            builder: (context, _) {
+              final devices = targets.devices;
+              final labelStyle = Theme.of(context).textTheme.labelSmall?.copyWith(color: over ? scheme.onPrimary : null);
+              return Column(children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(4, 8, 4, 4),
+                  child: Text(
+                    over ? '놓고 고르기' : (highlight ? '여기에 놓기' : '보낼 곳'),
+                    style: labelStyle,
                     textAlign: TextAlign.center,
-                    maxLines: 3,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 11, color: over ? scheme.onPrimary : scheme.onSurface),
                   ),
-                ]),
-              ),
-            ),
+                ),
+                if (devices.isEmpty)
+                  Expanded(
+                    child: targets.loading
+                        ? const Center(child: CircularProgressIndicator())
+                        : SingleChildScrollView(child: NoTargetsHint(compact: true)),
+                  )
+                else
+                  for (final d in devices)
+                    Expanded(
+                      child: _WallSlot(
+                        device: d,
+                        dim: over,
+                        onTap: selectedCount > 0 ? () => onTapSend(d) : null,
+                      ),
+                    ),
+                if (targets.error != null && devices.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.all(6),
+                    child: Text(targets.error!, style: TextStyle(fontSize: 11, color: scheme.error), textAlign: TextAlign.center),
+                  ),
+              ]);
+            },
           ),
         );
-        // 꺼져 있는 ★ 기기는 흐리게 — 놓을 수는 있다(켜지면 받는다)
-        return device.online || over ? slot : Opacity(opacity: 0.5, child: slot);
       },
     );
+  }
+}
+
+class _WallSlot extends StatelessWidget {
+  const _WallSlot({required this.device, required this.dim, this.onTap});
+
+  final Device device;
+  /// 끌어서 벽 위에 있을 때 — 칸은 뒤로 물러나 보이게(놓는 곳은 벽 전체)
+  final bool dim;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final slot = Padding(
+      padding: const EdgeInsets.fromLTRB(6, 3, 6, 3),
+      // 칸 폭은 이름 길이와 상관없이 벽 너비로
+      child: Material(
+        color: scheme.surface,
+        borderRadius: BorderRadius.circular(14),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(14),
+          onTap: onTap,
+          child: Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(6),
+            child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+              Stack(clipBehavior: Clip.none, children: [
+                Icon(platformIcon(device.platform), size: 30, color: scheme.onSurface),
+                Positioned(right: -2, bottom: -2, child: OnlineDot(online: device.online)),
+                if (device.isFavorite)
+                  const Positioned(right: -8, top: -8, child: Icon(Icons.star, size: 14, color: Colors.amber)),
+              ]),
+              const SizedBox(height: 6),
+              Text(
+                device.name,
+                textAlign: TextAlign.center,
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 11, color: scheme.onSurface),
+              ),
+            ]),
+          ),
+        ),
+      ),
+    );
+    // 꺼져 있는 ★ 기기는 흐리게(켜지면 받는다). 끌어서 벽 위에 있을 때도 흐리게.
+    return device.online && !dim ? slot : Opacity(opacity: dim ? 0.35 : 0.5, child: slot);
   }
 }
 
