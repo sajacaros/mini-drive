@@ -53,7 +53,7 @@ class NoTargetsHint extends StatelessWidget {
 }
 
 /// 보낼 곳 고르기(바텀시트). 고르면 그 기기를 돌려준다.
-Future<Device?> pickTarget(BuildContext context) {
+Future<Device?> pickTarget(BuildContext context, {String title = '어디로 보낼까요?'}) {
   final targets = AppScope.of(context).targets;
   targets.refresh();
   return showModalBottomSheet<Device>(
@@ -67,7 +67,7 @@ Future<Device?> pickTarget(BuildContext context) {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Text('어디로 보낼까요?', style: Theme.of(ctx).textTheme.titleMedium),
+              Text(title, style: Theme.of(ctx).textTheme.titleMedium),
               const SizedBox(height: 8),
               if (devices.isEmpty && targets.loading) const Padding(padding: EdgeInsets.all(24), child: CircularProgressIndicator()),
               if (devices.isEmpty && !targets.loading) NoTargetsHint(),
