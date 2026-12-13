@@ -5,8 +5,7 @@
  * 이 브라우저가 "접속 중" 기기가 되어 받는다. /beemate 화면은 같은 상태를 읽어 보여 주고 설정만 바꾼다.
  *
  * 설정 단계가 없다. 로그인하면 이 브라우저가 기기로 자동 등록되고(client_id), 바로 받는다.
- *  - 이미지 → 클립보드(포커스가 있을 때. 없으면 알림 → 탭으로 돌아오는 순간 복사) + 폴더에 사본
- *  - 그 외 → 고른 폴더, 안 골랐으면 브라우저 다운로드 폴더(기본값)
+ *  - 사진이든 파일이든 → 고른 폴더, 안 골랐으면 브라우저 다운로드 폴더(기본값). 클립보드 복사는 하지 않는다.
  * 처리가 끝나면 서버에 받음 확인을 보낸다.
  *
  * 스트림에는 내용이 오지 않는다. `hello`(내 기기 id)를 받으면 한 번, `pending` 신호마다 한 번
@@ -41,13 +40,11 @@ import {
 import { extractErrorMessage } from "@/api/client";
 import { showToast } from "@/components/Toast";
 import {
-  copyImageToClipboard,
   defaultDeviceName,
   type DirHandle,
   type FolderState,
   forgetFolder,
   getClientId,
-  isImage,
   loadFolder,
   pickFolder,
   regrantFolder,
@@ -57,7 +54,7 @@ import {
 import { subscribeSse } from "@/lib/sse";
 import { useAuthStore } from "@/store/auth";
 
-export type LogStatus = "receiving" | "waiting-focus" | "done" | "error";
+export type LogStatus = "receiving" | "done" | "error";
 
 export interface LogItem {
   id: number;
@@ -132,7 +129,6 @@ interface BeemateReceiverValue {
   forgetFolder: () => Promise<void>;
   notifPerm: NotificationPermission | "unsupported";
   askNotification: () => Promise<void>;
-  finishClipboard: () => Promise<void>;
 }
 
 const Ctx = createContext<BeemateReceiverValue | null>(null);
@@ -177,10 +173,6 @@ function ReceiverInner({ userId, children }: { userId: number; children: ReactNo
   const [log, setLog] = useState<LogItem[]>([]);
   const seen = useRef(new Set<number>());
   const queue = useRef<Promise<void>>(Promise.resolve());
-  // 포커스를 기다리는 이미지 — 클립보드는 한 장만 담으므로 마지막 것만 의미가 있다.
-  const waitingClip = useRef<{ id: number; name: string; blob: Blob } | null>(null);
-  // 사진 도착 표시 전의 탭 제목 — 다른 화면은 저마다 제목을 쓰므로 고정값으로 되돌리지 않는다.
-  const titleBefore = useRef<string | null>(null);
 
   const patchLog = useCallback((id: number, patch: Partial<LogItem>) => {
     setLog((items) => items.map((it) => (it.id === id ? { ...it, ...patch } : it)));
@@ -216,28 +208,6 @@ function ReceiverInner({ userId, children }: { userId: number; children: ReactNo
 
   // --- 받기 -----------------------------------------------------------------------
 
-  const restoreTitle = () => {
-    if (titleBefore.current != null) {
-      document.title = titleBefore.current;
-      titleBefore.current = null;
-    }
-  };
-
-  const finishClipboard = useCallback(async () => {
-    const item = waitingClip.current;
-    if (!item || !document.hasFocus()) return;
-    waitingClip.current = null;
-    try {
-      await copyImageToClipboard(item.blob);
-      await ackTransfer(item.id).catch(() => undefined);
-      patchLog(item.id, { status: "done", note: "클립보드에 복사됨" });
-      restoreTitle();
-      elsewhere(`BeeMate — "${item.name}" 클립보드에 복사했습니다`);
-    } catch (err) {
-      patchLog(item.id, { status: "error", note: extractErrorMessage(err, "클립보드 복사 실패") });
-    }
-  }, [patchLog, elsewhere]);
-
   const receive = useCallback(
     async (t: BeemateTransfer) => {
       setLog((items) =>
@@ -255,43 +225,20 @@ function ReceiverInner({ userId, children }: { userId: number; children: ReactNo
       );
       try {
         const blob = await fetchContent(t.id);
-        const image = isImage(t.mime_type);
+        // 사진도 다른 파일처럼 저장만 한다(고른 폴더, 없으면 다운로드 폴더) — 클립보드 복사는 뺐다
+        // (2026-12-13 사용자 결정). 저장했으니 서버에는 바로 받음 확인.
         const dir = folderRef.current;
-        let savedAs: string | null = null;
+        let where: string;
         if (dir && (await dir.queryPermission({ mode: "readwrite" })) === "granted") {
-          savedAs = await saveToFolder(dir, t.name, blob);
-        } else if (!image) {
-          saveAsDownload(t.name, blob);
-          savedAs = DOWNLOADS;
-        }
-        const where = savedAs ? ` · ${savedAs === DOWNLOADS ? savedAs : `${savedAs} 저장`}` : "";
-
-        if (image && document.hasFocus()) {
-          await copyImageToClipboard(blob);
-          await ackTransfer(t.id);
-          patchLog(t.id, { status: "done", note: `클립보드에 복사됨${where}` });
-          elsewhere(`BeeMate — "${t.name}" 클립보드에 복사했습니다`);
-        } else if (image) {
-          // 포커스가 없으면 브라우저가 클립보드 쓰기를 거절한다. 폴더에 사본이 있으면 서버에서는
-          // 지워도 되지만, 없으면 복사가 끝날 때까지 서버에 남겨 둔다(탭을 닫아도 다시 받는다).
-          if (savedAs) await ackTransfer(t.id);
-          const prev = waitingClip.current;
-          if (prev) {
-            // 클립보드는 한 장만 담는다 — 앞 사진은 복사 기회가 없으므로 서버에서도 정리한다.
-            await ackTransfer(prev.id).catch(() => undefined);
-            patchLog(prev.id, { status: "done", note: "다음 사진이 도착해 복사를 건너뜀" });
-          }
-          waitingClip.current = { id: t.id, name: t.name, blob };
-          patchLog(t.id, { status: "waiting-focus", note: `탭으로 돌아오면 복사합니다${where}` });
-          titleBefore.current ??= document.title;
-          document.title = "(사진 도착) BeeMate";
-          notify("사진이 도착했습니다", `${t.name} — 눌러서 클립보드에 복사`);
+          where = `${await saveToFolder(dir, t.name, blob)} 저장`;
         } else {
-          await ackTransfer(t.id);
-          patchLog(t.id, { status: "done", note: `저장됨 · ${savedAs ?? DOWNLOADS}` });
-          elsewhere(`BeeMate — "${t.name}" 받음 · ${savedAs ?? DOWNLOADS}`);
-          if (!document.hasFocus()) notify("파일이 도착했습니다", t.name);
+          saveAsDownload(t.name, blob);
+          where = DOWNLOADS;
         }
+        await ackTransfer(t.id);
+        patchLog(t.id, { status: "done", note: `저장됨 · ${where}` });
+        elsewhere(`BeeMate — "${t.name}" 받음 · ${where}`);
+        if (!document.hasFocus()) notify("파일이 도착했습니다", t.name);
       } catch (err) {
         seen.current.delete(t.id); // 다음 신호·재접속 때 다시 시도한다
         patchLog(t.id, { status: "error", note: extractErrorMessage(err, "받지 못했습니다") });
@@ -354,16 +301,6 @@ function ReceiverInner({ userId, children }: { userId: number; children: ReactNo
     );
   }, [userId, pull, refreshDevices]);
 
-  useEffect(() => {
-    const onFocus = () => void finishClipboard();
-    window.addEventListener("focus", onFocus);
-    document.addEventListener("visibilitychange", onFocus);
-    return () => {
-      window.removeEventListener("focus", onFocus);
-      document.removeEventListener("visibilitychange", onFocus);
-    };
-  }, [finishClipboard]);
-
   // --- 설정 -----------------------------------------------------------------------
 
   const onPickFolder = useCallback(async () => {
@@ -409,7 +346,6 @@ function ReceiverInner({ userId, children }: { userId: number; children: ReactNo
       forgetFolder: onForgetFolder,
       notifPerm,
       askNotification,
-      finishClipboard,
     }),
     [
       deviceId,
@@ -423,7 +359,6 @@ function ReceiverInner({ userId, children }: { userId: number; children: ReactNo
       onForgetFolder,
       notifPerm,
       askNotification,
-      finishClipboard,
     ],
   );
 
