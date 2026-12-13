@@ -45,7 +45,7 @@ class NoTargetsHint extends StatelessWidget {
         child: Text(
           compact
               ? '다른 기기에서 BeeMate 를 켜 두세요'
-              : '보낼 곳이 없습니다.\n다른 폰에서 BeeMate 앱을, PC 에서 드라이브의 BeeMate 탭을 켜 두거나 그 기기에 ★ 를 켜 두세요.',
+              : '보낼 곳이 없습니다.\n다른 폰에서 BeeMate 앱을, PC 에서 드라이브에 로그인해 두거나 그 기기에 ★ 를 켜 두세요.',
           textAlign: TextAlign.center,
           style: Theme.of(context).textTheme.bodySmall,
         ),

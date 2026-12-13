@@ -1,13 +1,27 @@
 // spec: spec/beemate.md — 브라우저끼리 보내고 받기, 실시간 기기 목록, 드라이브 BeeMate 폴더.
 
+import { readFileSync } from "node:fs";
+
 import { test, expect, type Browser, type Page } from "@playwright/test";
 
 /**
- * 같은 계정의 브라우저 두 개(= PC 두 대). 컨텍스트가 다르면 localStorage 가 달라 client_id 가 다르므로 서로 다른
- * 기기로 등록된다. storageState(로그인)는 프로젝트 설정의 것을 그대로 쓴다.
+ * 로그인 상태(storageState)에서 BeeMate 기기 이름표(client_id)만 뺀다. 받기는 로그인한 모든 화면에서 돌아서
+ * 로그인 셋업 때 만든 client_id 가 storageState 에 함께 저장된다 — 그대로 쓰면 두 컨텍스트가 같은 기기가 된다.
+ */
+function loginWithoutDevice() {
+  const state = JSON.parse(readFileSync("e2e/.auth/admin.json", "utf8")) as {
+    cookies: unknown[];
+    origins: { origin: string; localStorage: { name: string; value: string }[] }[];
+  };
+  for (const o of state.origins) o.localStorage = o.localStorage.filter((kv) => kv.name !== "beemate.clientId");
+  return state;
+}
+
+/**
+ * 같은 계정의 브라우저 두 개(= PC 두 대). 컨텍스트마다 client_id 를 새로 만들므로 서로 다른 기기로 등록된다.
  */
 async function openPc(browser: Browser, name: string): Promise<Page> {
-  const ctx = await browser.newContext({ storageState: "e2e/.auth/admin.json" });
+  const ctx = await browser.newContext({ storageState: loginWithoutDevice() as never });
   await ctx.grantPermissions(["clipboard-read", "clipboard-write"]);
   const page = await ctx.newPage();
   await page.goto("/beemate");
@@ -68,5 +82,38 @@ test.describe("BeeMate — 브라우저끼리", () => {
       timeout: 10_000,
     });
     await pcA.context().close();
+  });
+
+  test("BeeMate 화면이 아니어도 로그인만 되어 있으면 보낼 곳에 보이고 받는다", async ({ browser }) => {
+    const stamp = Date.now();
+    const pcA = await openPc(browser, `PC-A-${stamp}`);
+    const pcB = await openPc(browser, `PC-B-${stamp}`);
+
+    // B 는 드라이브 파일 목록으로 간다 — BeeMate 화면을 떠나도 접속 중으로 남는다
+    await pcB.goto("/");
+    const online = pcA.getByRole("radiogroup", { name: "접속 중인 기기" });
+    const toB = online.getByRole("radio", { name: new RegExp(`PC-B-${stamp}`) });
+    await expect(toB).toBeVisible({ timeout: 10_000 });
+
+    const fileName = `beemate-anywhere-${stamp}.txt`;
+    await pcA.getByTestId("beemate-send-input").setInputFiles({
+      name: fileName,
+      mimeType: "text/plain",
+      buffer: Buffer.from(`hello anywhere ${stamp}`),
+    });
+    await toB.click();
+    const download = pcB.waitForEvent("download");
+    await pcA.getByRole("button", { name: new RegExp(`→ PC-B-${stamp} 로 보내기`) }).click();
+
+    // B 는 파일 목록에 있는 채로 받는다 — 다운로드와 토스트
+    expect((await download).suggestedFilename()).toBe(fileName);
+    await expect(pcB.getByText(new RegExp(`BeeMate — "${fileName}" 받음`))).toBeVisible({ timeout: 15_000 });
+
+    // BeeMate 화면으로 오면 받은 항목에 남아 있다(같은 탭 상태)
+    await pcB.getByRole("link", { name: "BeeMate" }).first().click();
+    await expect(pcB.locator("li", { hasText: fileName })).toContainText("저장됨");
+
+    await pcA.context().close();
+    await pcB.context().close();
   });
 });
