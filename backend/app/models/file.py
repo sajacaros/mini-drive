@@ -64,6 +64,9 @@ class File(Base):
     current_version: Mapped[int] = mapped_column(
         Integer, nullable=False, server_default=text("1")
     )
+    # 현재 버전 내용 해시(services/content_hash.py 정의). 업로드 중복 판정에만 쓴다.
+    # NULL = 아직 모름(이 컬럼 이전 파일, 파트 크기가 다른 재개 업로드) — 다르다고 보고 묻는다.
+    content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
@@ -138,6 +141,8 @@ class FileVersion(Base):
     object_key: Mapped[str] = mapped_column(String(500), nullable=False)
     size: Mapped[int] = mapped_column(BigInteger, nullable=False)
     mime_type: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    # 이 버전 내용의 해시 — 버전 복구 시 files.content_hash 로 되돌린다.
+    content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     uploaded_by: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("users.id"), nullable=False
     )

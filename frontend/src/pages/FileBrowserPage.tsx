@@ -32,6 +32,8 @@ import { Thumbnail } from "@/components/Thumbnail";
 import { VersionHistoryModal } from "@/components/VersionHistoryModal";
 import { UploadStagingModal } from "@/components/UploadStagingModal";
 import { mergeStaged } from "@/lib/uploadStaging";
+import { UploadConflictModal, type ConflictChoice } from "@/components/UploadConflictModal";
+import { assignFreeNames, classifyUploads, type DiffersEntry } from "@/lib/uploadDedupe";
 import { useToast } from "@/components/Toast";
 import { Badge, EmptyState, ErrorState, LoadingState } from "@/components/ui";
 import {
@@ -92,6 +94,7 @@ import {
   collectFromInput,
   dropHasDirectory,
   entriesFromDrop,
+  type CollectedFile,
   type CollectedTree,
 } from "@/lib/fileTree";
 import {
@@ -174,6 +177,9 @@ interface UploadTask {
 }
 
 let uploadSeq = 0;
+
+/** 새 버전 업로드 대상 — 목록의 FileNode 든, 업로드 판정 결과든 이 셋만 있으면 된다. */
+type VersionTarget = Pick<FileNode, "id" | "name" | "current_version">;
 
 export function FileBrowserPage() {
   const toast = useToast();
@@ -274,7 +280,12 @@ export function FileBrowserPage() {
   const [versionsTarget, setVersionsTarget] = useState<FileNode | null>(null);
   // 새 버전 업로드: 파일 선택 대기 대상, 그리고 409 충돌 시 강제 덮어쓰기 후보.
   const [versionTarget, setVersionTarget] = useState<FileNode | null>(null);
-  const [conflict, setConflict] = useState<{ target: FileNode; file: File } | null>(null);
+  const [conflict, setConflict] = useState<{ target: VersionTarget; file: File } | null>(null);
+  // 같은 이름·다른 내용 파일 처리 방법을 묻는 중(uploadDedupe). resolve(null) = 업로드 취소.
+  const [conflictAsk, setConflictAsk] = useState<{
+    items: DiffersEntry[];
+    resolve: (choices: ConflictChoice[] | null) => void;
+  } | null>(null);
 
   // 폴더 업로드: 사전 검사 결과(확인 다이얼로그) 와 완료 후 실패 목록.
   const [folderPlan, setFolderPlan] = useState<{ tree: CollectedTree; plan: PreflightResult } | null>(
@@ -722,33 +733,115 @@ export function FileBrowserPage() {
 
     // 평평한 목록이라 디렉터리가 없다 — 폴더 트리를 만드는 1단계는 건너뛴다.
     const plan = preflight({ files: list.map((file) => ({ path: file.name, file })), dirs: [] }, remainingBytes);
-
-    // 용량이 모자라면 보내 봐야 전부 413 이다. 파일 수만큼 토스트를 띄우지 않고 한 번만 알린다.
-    if (plan.quotaShortfall > 0) {
-      toast.error(`저장 용량이 부족합니다 — ${formatBytes(plan.quotaShortfall)}이 더 필요합니다.`);
-      return;
-    }
     if (plan.entries.length === 0) {
       toast.error("업로드할 수 있는 파일이 없습니다.");
       if (plan.skipped.length > 0) setFolderFailures(plan.skipped);
       return;
     }
+    const label = plan.entries.length === 1 ? (plan.entries[0]?.file.name ?? "파일") : `파일 ${plan.entries.length}개`;
+    await dedupeAndUpload(plan, label, true);
+  };
 
-    const large = plan.entries.filter((e) => e.file.size > RESUMABLE_THRESHOLD);
-    const small = plan.entries.filter((e) => e.file.size <= RESUMABLE_THRESHOLD);
+  const askConflicts = (items: DiffersEntry[]) =>
+    new Promise<ConflictChoice[] | null>((resolve) => setConflictAsk({ items, resolve }));
+
+  /**
+   * 업로드 전 중복 판정(uploadDedupe) → 필요하면 묻기 → 갈래별로 보낸다.
+   *
+   *  - 같은 이름·같은 내용: 보내지 않고 **올린 것처럼** 성공으로 센다.
+   *  - 같은 이름·다른 내용: 새 버전 / 새 이름 / 건너뛰기 중 사용자가 고른 대로.
+   *  - 나머지: 예전 그대로(배치, 1GB 초과는 재개 업로드).
+   *
+   * flat=true 는 파일 선택·드롭이다 — 1GB 초과 파일을 개별 재개 태스크로 띄운다. 폴더 업로드는
+   * runFolderUpload 가 큰 파일까지 한 태스크 안에서 처리한다.
+   */
+  const dedupeAndUpload = async (plan: PreflightResult, label: string, flat: boolean) => {
+    // 1) 판정. 해시가 필요하면(같은 이름·같은 크기) 진행 태스크를 띄운다.
+    const checkId = ++uploadSeq;
+    let shown = false;
+    const verdict = await classifyUploads(plan.entries, parentId, (done, total) => {
+      if (!shown) {
+        shown = true;
+        setUploads((u) => [
+          ...u,
+          { id: checkId, name: `${label} · 같은 파일인지 확인 중`, percent: 0, status: "uploading" },
+        ]);
+      }
+      patchTask(checkId, { percent: total > 0 ? Math.round((done / total) * 100) : 100 });
+    });
+    if (shown) setUploads((u) => u.filter((t) => t.id !== checkId));
+
+    // 2) 다른 내용 → 묻는다.
+    let choices: ConflictChoice[] = [];
+    if (verdict.differs.length > 0) {
+      const picked = await askConflicts(verdict.differs);
+      if (picked === null) {
+        toast.info("업로드를 취소했습니다.");
+        return;
+      }
+      choices = picked;
+    }
+    const asVersion = verdict.differs.filter((_, i) => (choices[i] ?? "version") === "version");
+    const toRename = verdict.differs.filter((_, i) => choices[i] === "rename").map((d) => d.entry);
+    let renamed: CollectedFile[] = [];
+    if (toRename.length > 0) {
+      try {
+        renamed = await assignFreeNames(toRename, parentId);
+      } catch (err) {
+        toast.error(`새 이름을 정하지 못했습니다: ${extractErrorMessage(err, "확인 실패")}`);
+      }
+    }
+
+    // 3) 새 버전 — 파일마다 기존 버전 업로드 경로(진행 태스크·충돌 모달 포함)를 그대로 탄다.
+    for (const d of asVersion) {
+      const name = d.entry.path.split("/").pop() ?? d.entry.file.name;
+      void runVersionUpload(
+        { id: d.fileId, name, current_version: d.currentVersion },
+        d.entry.file,
+        d.currentVersion,
+      );
+    }
+
+    // 4) 새로 올릴 것.
+    const toUpload = [...verdict.fresh, ...renamed];
+    const already = verdict.same.length;
+    const skipped = [...plan.skipped, ...verdict.blocked];
+    const uploadBytes = toUpload.reduce((sum, e) => sum + e.file.size, 0);
+
+    if (toUpload.length === 0) {
+      if (skipped.length > 0) {
+        setFolderFailures(skipped);
+        toast.error(already > 0 ? `${already}개 완료 · ${skipped.length}개 실패` : "업로드에 실패했습니다.");
+      } else if (already > 0) {
+        // 같은 내용이 이미 있다 — 보낸 것은 없지만 사용자에겐 올린 것과 똑같이 보인다.
+        if (already === 1 && asVersion.length === 0) notifyUploadSuccess(label);
+        else toast.success(`${already}개 파일을 업로드했습니다.`);
+      }
+      return;
+    }
+
+    // 용량이 모자라면 보내 봐야 전부 413 이다. 파일 수만큼 토스트를 띄우지 않고 한 번만 알린다.
+    if (uploadBytes > remainingBytes) {
+      toast.error(`저장 용량이 부족합니다 — ${formatBytes(uploadBytes - remainingBytes)}이 더 필요합니다.`);
+      return;
+    }
+
+    const next: PreflightResult = { ...plan, entries: toUpload, skipped, totalBytes: uploadBytes };
+    if (!flat) {
+      await runBatchUpload(next, label, already);
+      return;
+    }
+    const large = toUpload.filter((e) => e.file.size > RESUMABLE_THRESHOLD);
+    const small = toUpload.filter((e) => e.file.size <= RESUMABLE_THRESHOLD);
     for (const entry of large) void startResumableTask(entry.file);
-
     if (small.length === 0) {
-      if (plan.skipped.length > 0) setFolderFailures(plan.skipped);
+      if (skipped.length > 0) setFolderFailures(skipped);
       return;
     }
     await runBatchUpload(
-      {
-        ...plan,
-        entries: small,
-        totalBytes: small.reduce((sum, e) => sum + e.file.size, 0),
-      },
-      small.length === 1 ? (small[0]?.file.name ?? "파일") : `파일 ${small.length}개`,
+      { ...next, entries: small, totalBytes: small.reduce((sum, e) => sum + e.file.size, 0) },
+      small.length + already === 1 ? (small[0]?.file.name ?? label) : `파일 ${small.length + already}개`,
+      already,
     );
   };
 
@@ -816,7 +909,7 @@ export function FileBrowserPage() {
     void runVersionUpload(target, file, target.current_version);
   };
 
-  const runVersionUpload = async (target: FileNode, file: File, baseVersion?: number) => {
+  const runVersionUpload = async (target: VersionTarget, file: File, baseVersion?: number) => {
     const id = ++uploadSeq;
     const name = `${file.name} (새 버전)`;
 
@@ -894,16 +987,17 @@ export function FileBrowserPage() {
     const current = folderPlan;
     setFolderPlan(null);
     if (!current) return;
-    await runBatchUpload(current.plan, current.plan.entries[0]?.path.split("/")[0] ?? "폴더");
+    await dedupeAndUpload(current.plan, current.plan.entries[0]?.path.split("/")[0] ?? "폴더", false);
   };
 
   /**
    * 배치 경로로 여러 파일을 올리고 진행률·실패를 **태스크 하나**에 집계한다.
    * 폴더 업로드와 여러 파일 선택이 공유하는 지점이다(runUpload 주석 참조).
    */
-  const runBatchUpload = async (plan: PreflightResult, label: string) => {
+  const runBatchUpload = async (plan: PreflightResult, label: string, already = 0) => {
     const id = ++uploadSeq;
-    const total = plan.entries.length;
+    // already = 같은 내용이 이미 있어 보내지 않은 파일 수. 올린 것으로 함께 센다.
+    const total = plan.entries.length + already;
     // 파일 하나뿐이면 "(0/1)" 이 군더더기다 — 이름만 보여준다.
     const named = (done: number) => (total > 1 ? `${label} (${done}/${total})` : label);
     setUploads((u) => [...u, { id, name: named(0), percent: 0, status: "uploading" }]);
@@ -915,7 +1009,7 @@ export function FileBrowserPage() {
           patchTask(id, {
             percent: plan.totalBytes > 0 ? Math.min(100, Math.round((bytes / plan.totalBytes) * 100)) : 100,
           }),
-        onCount: (done) => patchTask(id, { name: named(done) }),
+        onCount: (done) => patchTask(id, { name: named(done + already) }),
       });
     } catch (err) {
       const msg = uploadErrorFromException(err);
@@ -929,16 +1023,17 @@ export function FileBrowserPage() {
     patchTask(id, {
       percent: 100,
       status: failures.length > 0 ? "error" : "completed",
-      name: named(result.succeeded),
+      name: named(result.succeeded + already),
       error: failures.length > 0 ? `${failures.length}개 실패` : undefined,
       failures: failures.length > 0 ? failures : undefined,
     });
 
+    const succeeded = result.succeeded + already;
     if (failures.length === 0) {
       if (total === 1) notifyUploadSuccess(label);
-      else toast.success(`${result.succeeded}개 파일을 업로드했습니다.`);
-    } else if (result.succeeded > 0) {
-      toast.error(`${result.succeeded}개 완료 · ${failures.length}개 실패`);
+      else toast.success(`${succeeded}개 파일을 업로드했습니다.`);
+    } else if (succeeded > 0) {
+      toast.error(`${succeeded}개 완료 · ${failures.length}개 실패`);
     } else {
       toast.error("업로드에 실패했습니다.");
     }
@@ -1706,6 +1801,19 @@ export function FileBrowserPage() {
           이동하시겠습니까?
         </p>
       </Modal>
+
+      <UploadConflictModal
+        key={conflictAsk ? conflictAsk.items.map((d) => d.entry.path).join("\n") : "idle"}
+        items={conflictAsk?.items ?? null}
+        onConfirm={(choices) => {
+          conflictAsk?.resolve(choices);
+          setConflictAsk(null);
+        }}
+        onCancel={() => {
+          conflictAsk?.resolve(null);
+          setConflictAsk(null);
+        }}
+      />
 
       <UploadStagingModal
         files={staged}

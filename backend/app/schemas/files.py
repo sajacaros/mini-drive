@@ -139,6 +139,33 @@ class BatchUploadResponse(BaseModel):
     failed: int
 
 
+class UploadCheckItem(BaseModel):
+    """업로드 사전 확인 항목. path 는 배치 업로드와 같은 상대 경로("a.pdf", "docs/a.pdf")."""
+
+    path: str = Field(min_length=1, max_length=4096)
+    size: int = Field(ge=0)
+    # 내용 해시(services/content_hash.py 정의, hex 64).
+    # 서버가 need_hash 로 요청할 때만 보낸다.
+    content_hash: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{64}$")
+
+
+class UploadCheckRequest(BaseModel):
+    parent_id: int | None = None
+    items: list[UploadCheckItem] = Field(max_length=1000)
+
+
+class UploadCheckResult(BaseModel):
+    path: str
+    status: Literal["new", "same", "differs", "need_hash", "blocked"]
+    file_id: int | None = None
+    current_version: int | None = None
+    detail: str | None = None
+
+
+class UploadCheckResponse(BaseModel):
+    items: list[UploadCheckResult]
+
+
 class FileRenameRequest(BaseModel):
     """이름 변경 (PRD 6.2 PUT /api/files/{id})."""
 

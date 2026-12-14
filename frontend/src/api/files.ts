@@ -12,6 +12,7 @@ import type {
   FileVersionListResponse,
   ResumablePart,
   ResumableSession,
+  UploadCheckResult,
 } from "./types";
 
 export async function listFiles(
@@ -64,6 +65,18 @@ export async function uploadFile(
     },
   });
   return data;
+}
+
+/** 업로드 전에 항목별로 새로 올릴지·건너뛸지·물어볼지 판정받는다. content_hash 는 need_hash 일 때만. */
+export async function uploadCheck(
+  parentId: number | null,
+  items: { path: string; size: number; content_hash?: string }[],
+): Promise<UploadCheckResult[]> {
+  const { data } = await apiClient.post<{ items: UploadCheckResult[] }>("/files/upload-check", {
+    parent_id: parentId,
+    items,
+  });
+  return data.items;
 }
 
 /**

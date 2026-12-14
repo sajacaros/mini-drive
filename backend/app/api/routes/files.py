@@ -44,6 +44,9 @@ from app.schemas.files import (
     FileVersionListResponse,
     FileVersionResponse,
     FolderCreateRequest,
+    UploadCheckRequest,
+    UploadCheckResponse,
+    UploadCheckResult,
 )
 from app.schemas.permissions import (
     DirectPermissionResponse,
@@ -210,6 +213,23 @@ async def upload(
     except FileServiceError as exc:
         raise _http_error(exc) from exc
     return FileResponse.model_validate(created)
+
+
+@router.post("/upload-check", response_model=UploadCheckResponse)
+async def upload_check(
+    payload: UploadCheckRequest, user: CurrentUser, session: DbSession
+) -> UploadCheckResponse:
+    """업로드 전에 항목마다 새로 올릴지·건너뛸지·물어볼지 판정한다(files_service.check_upload)."""
+    try:
+        results = await files_service.check_upload(
+            session,
+            user,
+            payload.parent_id,
+            [(it.path, it.size, it.content_hash) for it in payload.items],
+        )
+    except FileServiceError as exc:
+        raise _http_error(exc) from exc
+    return UploadCheckResponse(items=[UploadCheckResult.model_validate(r) for r in results])
 
 
 @router.post(

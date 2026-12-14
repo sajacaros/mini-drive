@@ -30,6 +30,7 @@ from app.core.config import settings
 from app.core.logging import get_logger
 from app.core.metrics import observe_download_bytes
 from app.models import File, FileGroupPermission, FileVersion, Group, User
+from app.services import content_hash as content_hash_service
 from app.services import file_events as file_events_service
 from app.services import permissions as permissions_service
 from app.services import previews as previews_service
@@ -704,6 +705,10 @@ async def upload_file(
 
     parent = await _resolve_parent(session, user, parent_id, need="write")
 
+    # 업로드 중복 판정용 내용 해시. 스풀 파일(로컬 디스크)을 한 번 더 읽는다 — 이 경로는
+    # 1 GiB 이하라 몇 초 안이다. 그보다 큰 파일은 재개 업로드가 파트마다 해시한다.
+    content_hash = await content_hash_service.hash_upload(upload)
+
     # 1) 할당량 원자적 선점 (같은 트랜잭션 — 실패 시 롤백으로 함께 취소).
     if not await _reserve_quota(session, user.id, size):
         await session.rollback()
@@ -721,6 +726,7 @@ async def upload_file(
         size=size,
         is_folder=False,
         current_version=1,
+        content_hash=content_hash,
     )
     session.add(file)
     try:
@@ -739,6 +745,7 @@ async def upload_file(
             object_key=file_key,
             size=size,
             mime_type=mime,
+            content_hash=content_hash,
             uploaded_by=user.id,
         )
     )
@@ -1030,6 +1037,86 @@ async def batch_upload(
     return items, folders
 
 
+# --- 업로드 사전 확인 (같은 이름·같은 내용이면 올리지 않는다) ----------------------
+#
+# 클라이언트가 바이트를 보내기 전에 (경로, 크기, [내용 해시]) 를 보내 항목마다 판정을 받는다.
+#   new       같은 자리에 아무것도 없다 → 올린다.
+#   same      같은 이름·같은 내용(해시 일치) → 올리지 않는다. 사용자에겐 올린 것처럼 보인다.
+#   differs   같은 이름, 다른 내용 → 사용자에게 묻는다(새 버전 / 새 이름 / 건너뛰기).
+#   need_hash 같은 이름·같은 크기인데 해시를 안 보냈다 → 클라이언트가 해시해 다시 묻는다.
+#   blocked   같은 이름의 폴더가 있거나 경로 중간이 파일이다 → 올릴 수 없다.
+#
+# 크기가 다르면 해시 없이 바로 differs 다 — 대부분의 파일은 해시를 계산하지 않는다.
+# 저장된 해시가 없으면(이 기능 이전 파일) 같다고 단정할 수 없으므로 differs 다. 잘못 건너뛰면
+# 사용자는 올렸다고 믿는데 내용이 옛것인 상태가 되므로, 모를 때는 늘 묻는 쪽으로 기운다.
+# 판정은 조언일 뿐이다 — 확인과 업로드 사이에 누가 바꿔도 업로드 자체의 409/버전 충돌이 막는다.
+
+
+async def check_upload(
+    session: AsyncSession,
+    user: User,
+    parent_id: int | None,
+    items: Sequence[tuple[str, int, str | None]],
+) -> list[dict[str, Any]]:
+    """(경로, 크기, 해시|None) 목록을 판정한다. 결과 순서는 입력과 같다."""
+    root_id = (await _resolve_parent(session, user, parent_id, need="write")).id
+    # (부모 id, 이름) → 자식. None 은 "없음", False 는 "폴더가 아님(파일)".
+    folder_cache: dict[tuple[int, str], int | None | bool] = {}
+
+    async def resolve_dir(segments: Sequence[str]) -> int | None | bool:
+        """폴더 경로를 읽기 전용으로 따라간다. 없으면 None, 중간이 파일이면 False."""
+        current = root_id
+        for seg in segments:
+            key = (current, seg)
+            if key not in folder_cache:
+                child = await _lookup_child(session, current, seg)
+                if child is None:
+                    folder_cache[key] = None
+                else:
+                    folder_cache[key] = child.id if child.is_folder else False
+            hit = folder_cache[key]
+            if hit is None or hit is False:
+                return hit
+            assert isinstance(hit, int)
+            current = hit
+        return current
+
+    out: list[dict[str, Any]] = []
+    for raw_path, size, client_hash in items:
+        result: dict[str, Any] = {"path": raw_path}
+        out.append(result)
+        try:
+            *dir_segments, name = normalize_relpath(raw_path)
+        except FileServiceError as exc:
+            result.update(status="blocked", detail=exc.detail)
+            continue
+        folder = await resolve_dir(dir_segments)
+        if folder is None:
+            result["status"] = "new"
+            continue
+        if folder is False:
+            result.update(status="blocked", detail="경로 중간에 같은 이름의 파일이 있습니다.")
+            continue
+        assert isinstance(folder, int)
+        existing = await _lookup_child(session, folder, name)
+        if existing is None:
+            result["status"] = "new"
+            continue
+        if existing.is_folder:
+            result.update(status="blocked", detail="같은 이름의 폴더가 있습니다.")
+            continue
+        result.update(file_id=existing.id, current_version=existing.current_version)
+        if existing.size != size:
+            result["status"] = "differs"
+        elif client_hash is None:
+            result["status"] = "need_hash"
+        elif existing.content_hash is not None and existing.content_hash == client_hash.lower():
+            result["status"] = "same"
+        else:
+            result["status"] = "differs"
+    return out
+
+
 # --- 다운로드 (게이트웨이 모델) ---------------------------------------------
 
 
@@ -1157,6 +1244,7 @@ async def _commit_new_version(
     size: int,
     mime: str,
     uploaded_by: int,
+    content_hash: str | None,
     write_new_content: Callable[[str], Awaitable[None]],
 ) -> File:
     """새 버전 생성의 공통 절차 — 재업로드/복구가 공유한다.
@@ -1186,6 +1274,7 @@ async def _commit_new_version(
             object_key=prev_original_key,
             size=size,
             mime_type=mime,
+            content_hash=content_hash,
             uploaded_by=uploaded_by,
         )
     )
@@ -1193,6 +1282,7 @@ async def _commit_new_version(
     file.current_version = new_version
     file.size = size
     file.mime_type = mime
+    file.content_hash = content_hash
     try:
         await session.flush()
     except IntegrityError as exc:
@@ -1308,6 +1398,7 @@ async def reupload_file(
     if size > MAX_FILE_SIZE:
         raise FileServiceError(413, "파일 크기가 상한(10GB)을 초과했습니다.")
     mime = upload.content_type or file.mime_type or "application/octet-stream"
+    content_hash = await content_hash_service.hash_upload(upload)
 
     # 할당량 선점 — 스냅샷이 이전 바이트를 점유하므로 새 크기만큼만 추가 선점.
     if not await _reserve_quota(session, user.id, size):
@@ -1325,6 +1416,7 @@ async def reupload_file(
         size=size,
         mime=mime,
         uploaded_by=user.id,
+        content_hash=content_hash,
         write_new_content=_put_stream,
     )
 
@@ -1411,6 +1503,7 @@ async def restore_version(
     # 대상 버전 키를 미리 확정한다 — 스냅샷 단계에서 현재 버전 행 object_key 가 바뀌므로,
     # 대상이 곧 현재 버전이면 그 키(=file_key)를 먼저 캡처해 둔다.
     target_size = target.size
+    target_hash = target.content_hash
     target_mime = target.mime_type or file.mime_type or "application/octet-stream"
     target_key = target.object_key
 
@@ -1431,6 +1524,7 @@ async def restore_version(
         size=target_size,
         mime=target_mime,
         uploaded_by=user.id,
+        content_hash=target_hash,
         write_new_content=_copy_from_target,
     )
 
