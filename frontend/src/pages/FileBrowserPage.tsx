@@ -30,6 +30,8 @@ import { PreviewModal } from "@/components/PreviewModal";
 import { ShareModal } from "@/components/ShareModal";
 import { Thumbnail } from "@/components/Thumbnail";
 import { VersionHistoryModal } from "@/components/VersionHistoryModal";
+import { UploadStagingModal } from "@/components/UploadStagingModal";
+import { mergeStaged } from "@/lib/uploadStaging";
 import { useToast } from "@/components/Toast";
 import { Badge, EmptyState, ErrorState, LoadingState } from "@/components/ui";
 import {
@@ -198,6 +200,8 @@ export function FileBrowserPage() {
     () => pathFromHistory(location.state, urlFolderId) ?? [ROOT_CRUMB],
   );
   const [items, setItems] = useState<FileNode[]>([]);
+  // 업로드 담기 목록. null 이면 담기 창이 닫혀 있다(UploadStagingModal 주석 참조).
+  const [staged, setStaged] = useState<File[] | null>(null);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(true);
@@ -1204,8 +1208,10 @@ export function FileBrowserPage() {
             multiple
             className="hidden"
             onChange={(e) => {
-              if (e.target.files) void runUpload(e.target.files);
+              // 바로 올리지 않고 담기 창에 모은다 — 휴대폰 선택창은 한 번에 하나만 고르기 쉽다.
+              const picked = e.target.files ? Array.from(e.target.files) : [];
               e.target.value = "";
+              if (picked.length > 0) setStaged((cur) => mergeStaged(cur ?? [], picked));
             }}
           />
           {/*
@@ -1700,6 +1706,18 @@ export function FileBrowserPage() {
           이동하시겠습니까?
         </p>
       </Modal>
+
+      <UploadStagingModal
+        files={staged}
+        existingNames={new Set(items.map((it) => it.name))}
+        onAddMore={() => fileInputRef.current?.click()}
+        onChange={setStaged}
+        onClose={() => setStaged(null)}
+        onUpload={(files) => {
+          setStaged(null);
+          void runUpload(files);
+        }}
+      />
 
       {/* 버전 충돌 안내 */}
       <Modal

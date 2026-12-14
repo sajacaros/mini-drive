@@ -90,6 +90,8 @@ test.describe("여러 파일 업로드", () => {
       const chooser = await chooserPromise;
       expect(chooser.isMultiple()).toBe(true);
       await chooser.setFiles(files);
+      // 고른 파일은 담기 창에 모이고, 업로드 버튼을 눌러야 올라간다.
+      await page.getByTestId("upload-staging-confirm").click();
 
       // expect: 12개를 한 번에 올렸다는 집계 토스트 하나 (파일마다 하나가 아니다).
       await expect(page.getByText(`${FILE_COUNT}개 파일을 업로드했습니다.`)).toBeVisible();
