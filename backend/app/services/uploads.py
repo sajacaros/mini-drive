@@ -26,11 +26,13 @@ import secrets
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import delete, select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.models import File, FileVersion, UploadSession, User
+from app.models import File, FileVersion, UploadPartDigest, UploadSession, User
+from app.services import content_hash as content_hash_service
 from app.services import file_events as file_events_service
 from app.services import files as files_service
 from app.services import thumbnails as thumbnails_service
@@ -304,7 +306,39 @@ async def upload_part(
         )
     except Exception as exc:  # noqa: BLE001
         raise FileServiceError(502, "파트 업로드에 실패했습니다.") from exc
+
+    # 내용 해시용 파트 다이제스트 — 파트 크기가 해시 조각 크기와 같을 때만 의미가 있다.
+    if row.part_size == content_hash_service.HASH_CHUNK:
+        digest = content_hash_service.chunk_digest(data).hex()
+        stmt = pg_insert(UploadPartDigest).values(
+            session_id=row.id, part_number=part_number, digest=digest
+        )
+        await session.execute(
+            stmt.on_conflict_do_update(
+                index_elements=["session_id", "part_number"], set_={"digest": digest}
+            )
+        )
+        await session.commit()
     return part_number, len(data), etag
+
+
+async def _session_content_hash(
+    session: AsyncSession, row: UploadSession, total_parts: int
+) -> str | None:
+    """파트 다이제스트를 합쳐 content_hash 를 만든다. 하나라도 비면 None(모름)."""
+    if row.part_size != content_hash_service.HASH_CHUNK:
+        return None
+    rows = await session.execute(
+        select(UploadPartDigest.part_number, UploadPartDigest.digest).where(
+            UploadPartDigest.session_id == row.id
+        )
+    )
+    digests: dict[int, str] = {pn: d for pn, d in rows.all()}
+    if set(digests) != set(range(1, total_parts + 1)):
+        return None
+    return content_hash_service.combine(
+        bytes.fromhex(digests[pn]) for pn in range(1, total_parts + 1)
+    )
 
 
 async def session_status(
@@ -357,12 +391,15 @@ async def complete_upload(
 
     complete_parts = [(pn, etag) for pn, _size, etag in sorted(parts)]
     real_size = received_bytes(parts)
+    content_hash = await _session_content_hash(session, row, total_parts)
 
     if row.kind == "version":
         return await _complete_version(
-            session, storage, user, row, complete_parts, real_size
+            session, storage, user, row, complete_parts, real_size, content_hash
         )
-    return await _complete_new(session, storage, user, row, complete_parts, real_size)
+    return await _complete_new(
+        session, storage, user, row, complete_parts, real_size, content_hash
+    )
 
 
 async def _complete_new(
@@ -372,6 +409,7 @@ async def _complete_new(
     row: UploadSession,
     complete_parts: list[tuple[int, str]],
     real_size: int,
+    content_hash: str | None,
 ) -> File:
     """새 파일 완료 — 기존 upload_file 의 DB 경로를 미리 선점한 file_id 로 재현한다."""
     # 롤백 후에도 안전하게 폐기할 수 있도록 세션 식별값을 미리 원시값으로 캡처한다.
@@ -398,6 +436,7 @@ async def _complete_new(
         size=real_size,
         is_folder=False,
         current_version=1,
+        content_hash=content_hash,
     )
     session.add(file)
     session.add(
@@ -407,6 +446,7 @@ async def _complete_new(
             object_key=row.object_key,
             size=real_size,
             mime_type=row.mime_type,
+            content_hash=content_hash,
             uploaded_by=user.id,
         )
     )
@@ -463,6 +503,7 @@ async def _complete_version(
     row: UploadSession,
     complete_parts: list[tuple[int, str]],
     real_size: int,
+    content_hash: str | None,
 ) -> File:
     """재업로드 완료 — 기존 재업로드와 동일한 _commit_new_version 경로에 합류한다."""
     sid, object_key, upload_id = row.id, row.object_key, row.upload_id
@@ -498,5 +539,6 @@ async def _complete_version(
         size=real_size,
         mime=row.mime_type or file.mime_type or "application/octet-stream",
         uploaded_by=user.id,
+        content_hash=content_hash,
         write_new_content=_merge,
     )

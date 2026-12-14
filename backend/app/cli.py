@@ -6,6 +6,8 @@
   영구 삭제한다. `--loop` 은 `purger` 사이드카가 쓰는 모드다.
 - `python -m app.cli index-wiki [--once|--loop]` — 위키 인덱싱 큐를 처리한다.
   `--loop` 은 `wiki-indexer` 사이드카가 쓰는 모드다 (spec/wiki-index.md).
+- `python -m app.cli backfill-content-hash` — 내용 해시가 비어 있는 파일 버전을 저장소에서 읽어
+  채운다(업로드 중복 판정용, 마이그레이션 0026). 여러 번 돌려도 안전하다.
 - `python -m app.cli reconcile-wiki` — 색인 상태를 유효 상태에 맞춘다. `purger` 회차와
   인덱서 기동 때 자동으로 도는 것과 같은 스윕이고, 이 서브커맨드는 손으로 확인할 때 쓴다.
 """
@@ -27,6 +29,7 @@ from app.core.database import SessionFactory
 from app.core.logging import configure_logging, get_logger
 from app.core.security import PasswordPolicyError, validate_password_policy
 from app.services import beemate as beemate_service
+from app.services import content_hash as content_hash_service
 from app.services import trash as trash_service
 from app.services import wiki as wiki_service
 from app.services import wiki_indexer, wiki_llm
@@ -300,6 +303,58 @@ async def _index_wiki(*, loop: bool, limit: int) -> int:
             await asyncio.sleep(_IDLE_SLEEP_SECONDS)
 
 
+async def _backfill_content_hash(*, limit: int | None) -> int:
+    """content_hash 가 NULL 인 버전을 저장소에서 스트리밍해 채운다.
+
+    버전 행마다 따로 커밋한다 — 중간에 끊겨도 다시 돌리면 남은 것만 한다. 현재 버전이면
+    files.content_hash 도 함께 채운다.
+    """
+    from sqlalchemy import select, update
+
+    from app.models import File, FileVersion
+
+    storage = get_storage()
+    done = failed = 0
+    async with SessionFactory() as session:
+        stmt = (
+            select(FileVersion.id, FileVersion.file_id, FileVersion.version, FileVersion.object_key)
+            .where(FileVersion.content_hash.is_(None))
+            .order_by(FileVersion.id)
+        )
+        if limit:
+            stmt = stmt.limit(limit)
+        rows = (await session.execute(stmt)).all()
+    print(f"[backfill-content-hash] 대상 {len(rows)}개 버전")
+
+    def _hash_object(key: str) -> str:
+        obj = storage.get(key)
+        try:
+            return content_hash_service.hash_stream(obj.stream(1024 * 1024))
+        finally:
+            obj.close()
+
+    for version_id, file_id, version, key in rows:
+        try:
+            digest = await asyncio.to_thread(_hash_object, key)
+        except Exception as exc:  # noqa: BLE001 - 하나가 없어도 나머지는 계속한다
+            failed += 1
+            print(f"[backfill-content-hash] 실패 file={file_id} v{version}: {exc}", file=sys.stderr)
+            continue
+        async with SessionFactory() as session:
+            await session.execute(
+                update(FileVersion).where(FileVersion.id == version_id).values(content_hash=digest)
+            )
+            await session.execute(
+                update(File)
+                .where(File.id == file_id, File.current_version == version)
+                .values(content_hash=digest)
+            )
+            await session.commit()
+        done += 1
+    print(f"[backfill-content-hash] 완료 {done}개, 실패 {failed}개")
+    return 0 if failed == 0 else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="app.cli")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -343,6 +398,11 @@ def main(argv: list[str] | None = None) -> int:
         "--limit", type=int, default=5, help="한 회차에 처리할 최대 문서 수"
     )
 
+    p_backfill = sub.add_parser(
+        "backfill-content-hash", help="비어 있는 파일 내용 해시를 저장소에서 읽어 채운다"
+    )
+    p_backfill.add_argument("--limit", type=int, default=None, help="이번에 처리할 최대 버전 수")
+
     p_reconcile = sub.add_parser(
         "reconcile-wiki",
         help="색인 상태를 유효 상태에 맞춘다 (purger 가 하루 1회 자동 실행 — 수동 확인용)",
@@ -364,6 +424,8 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_purge_trash(dry_run=args.dry_run, loop=args.loop))
     if args.command == "index-wiki":
         return asyncio.run(_index_wiki(loop=args.loop, limit=args.limit))
+    if args.command == "backfill-content-hash":
+        return asyncio.run(_backfill_content_hash(limit=args.limit))
     if args.command == "reconcile-wiki":
         return asyncio.run(_reconcile_wiki_cli(dry_run=args.dry_run))
     return 1

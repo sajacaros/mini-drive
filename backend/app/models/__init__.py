@@ -34,7 +34,7 @@ from app.models.permission import FileGroupPermission
 from app.models.share import Share
 from app.models.signup_code import SignupCode
 from app.models.todo import Routine, TodoItem
-from app.models.upload_session import UploadSession
+from app.models.upload_session import UploadPartDigest, UploadSession
 from app.models.user import User
 from app.models.wiki import WikiDocument
 
@@ -51,6 +51,7 @@ __all__ = [
     "FileFavorite",
     "FileRecent",
     "AuditLog",
+    "UploadPartDigest",
     "UploadSession",
     "SignupCode",
     "AppSetting",

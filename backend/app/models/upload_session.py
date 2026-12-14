@@ -74,3 +74,18 @@ class UploadSession(Base):
 
     def __repr__(self) -> str:  # pragma: no cover - 디버깅 편의
         return f"<UploadSession id={self.id!r} kind={self.kind} file_id={self.file_id}>"
+
+
+class UploadPartDigest(Base):
+    """재개 업로드 파트별 SHA-256 — 완료 때 합쳐 files.content_hash 를 만든다(content_hash.py).
+
+    파트가 순서 없이·재시도로 여러 번 와도 (세션, 파트 번호) 마지막 값만 남는다.
+    """
+
+    __tablename__ = "upload_part_digests"
+
+    session_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("upload_sessions.id", ondelete="CASCADE"), primary_key=True
+    )
+    part_number: Mapped[int] = mapped_column(Integer, primary_key=True)
+    digest: Mapped[str] = mapped_column(String(64), nullable=False)

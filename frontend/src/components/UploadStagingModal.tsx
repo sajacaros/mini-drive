@@ -5,10 +5,10 @@
  * 여러 개를 고르려면 길게 눌러야 하는데 이걸 아는 사람이 드물다. 그래서 선택창을 몇 번이고
  * 다시 열어 담을 수 있게 하고, "업로드"는 사용자가 직접 누르게 한다.
  *
- * 같은 이름이 현재 폴더에 이미 있으면 서버가 409 로 거절한다(uq_files_sibling_name). 그걸
- * 바이트를 다 보낸 뒤에야 알게 되면 휴대폰에선 수십 초를 날리므로, 담는 단계에서 미리
- * 표시하고 "새 이름으로" 를 고를 수 있게 한다. 판단 기준은 지금 화면에 불러온 목록이라
- * 완전하지 않다 — 최종 판정은 여전히 서버가 한다.
+ * 폴더에 같은 이름이 이미 있는 파일은 표시만 한다. 실제 처리는 업로드를 누른 뒤 서버 판정으로
+ * 정한다(uploadDedupe.ts — 같은 내용이면 건너뛰고, 다르면 새 버전/새 이름/건너뛰기를 묻는다).
+ * 담긴 목록 안에서 이름이 겹치는 것은 서버 판정으로 못 가리므로(둘 다 "새 파일") 여기서 새 이름을
+ * 붙이게 한다.
  */
 
 import { Modal } from "@/components/Modal";
@@ -36,11 +36,13 @@ export function UploadStagingModal({
 }: UploadStagingModalProps) {
   const list = files ?? [];
 
-  // 이름이 겹치는 항목: 폴더에 이미 있거나, 담긴 목록 안에서 앞 항목과 같은 이름.
+  // inFolder: 폴더에 같은 이름이 있다(업로드 때 확인). dup: 담긴 목록 안 앞 항목과 같은 이름.
+  const inFolder = new Set<number>();
   const conflicts = new Set<number>();
   const seenNames = new Set<string>();
   list.forEach((f, i) => {
-    if (existingNames.has(f.name) || seenNames.has(f.name)) conflicts.add(i);
+    if (seenNames.has(f.name)) conflicts.add(i);
+    else if (existingNames.has(f.name)) inFolder.add(i);
     seenNames.add(f.name);
   });
 
@@ -107,9 +109,7 @@ export function UploadStagingModal({
           </p>
           {conflicts.size > 0 && (
             <div className="mb-2 flex items-center justify-between gap-2 rounded border border-[var(--warning)] px-3 py-2 text-sm text-warning">
-              <span>
-                같은 이름이 이미 있는 파일 {conflicts.size}개는 이대로면 올라가지 않습니다.
-              </span>
+              <span>담은 파일 중 이름이 겹치는 것이 {conflicts.size}개 있습니다.</span>
               <button className="btn btn-ghost shrink-0 px-2 py-1 text-sm" onClick={renameAll}>
                 모두 새 이름으로
               </button>
@@ -124,7 +124,10 @@ export function UploadStagingModal({
                   </div>
                   <div className="text-xs text-muted">
                     {formatBytes(f.size)}
-                    {conflicts.has(i) && <span className="ml-2 text-warning">같은 이름 있음</span>}
+                    {conflicts.has(i) && <span className="ml-2 text-warning">이름 겹침</span>}
+                    {inFolder.has(i) && (
+                      <span className="ml-2 text-muted">· 폴더에 같은 이름 있음 (올릴 때 확인)</span>
+                    )}
                   </div>
                 </div>
                 {conflicts.has(i) && (

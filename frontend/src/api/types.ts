@@ -114,6 +114,17 @@ export interface BatchUploadResponse {
   failed: number;
 }
 
+/** 업로드 사전 확인 판정 (POST /files/upload-check). 백엔드 files_service.check_upload 주석 참조. */
+export type UploadCheckStatus = "new" | "same" | "differs" | "need_hash" | "blocked";
+
+export interface UploadCheckResult {
+  path: string;
+  status: UploadCheckStatus;
+  file_id: number | null;
+  current_version: number | null;
+  detail: string | null;
+}
+
 /**
  * 폴더 URL 진입 시 복원할 경로 (GET /files/{id}/breadcrumb).
  *
