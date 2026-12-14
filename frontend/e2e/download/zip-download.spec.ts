@@ -22,6 +22,8 @@ async function upload(page: Page, filePath: string) {
   const chooser = page.waitForEvent("filechooser");
   await page.getByRole("button", { name: "업로드", exact: true }).click();
   await (await chooser).setFiles(filePath);
+  // 고른 파일은 담기 창에 모이고, 업로드 버튼을 눌러야 올라간다.
+  await page.getByTestId("upload-staging-confirm").click();
   const name = path.basename(filePath);
   await expect(page.getByRole("row", { name: new RegExp(name.replace(".", "\\.")) })).toBeVisible({
     timeout: 20_000,

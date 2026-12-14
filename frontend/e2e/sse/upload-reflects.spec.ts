@@ -34,6 +34,8 @@ test.describe("실시간 목록 갱신 (SSE)", () => {
       await page.getByRole("button", { name: "업로드", exact: true }).click();
       const fileChooser = await fileChooserPromise;
       await fileChooser.setFiles(filePath);
+      // 고른 파일은 담기 창에 모이고, 업로드 버튼을 눌러야 올라간다.
+      await page.getByTestId("upload-staging-confirm").click();
 
       // expect: 완료 토스트가 노출된다. 소형(≤1GB)·대형(resumable) 업로드 모두 공통 핸들러
       // (FileBrowserPage.notifyUploadSuccess)로 동일 문구를 띄운다. 전이성 토스트라 느린 단언

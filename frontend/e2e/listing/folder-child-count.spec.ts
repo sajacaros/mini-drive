@@ -81,6 +81,8 @@ test.describe("폴더 항목 수", () => {
       const chooserPromise = page.waitForEvent("filechooser");
       await page.getByRole("button", { name: "업로드", exact: true }).click();
       (await chooserPromise).setFiles(files);
+      // 고른 파일은 담기 창에 모이고, 업로드 버튼을 눌러야 올라간다.
+      await page.getByTestId("upload-staging-confirm").click();
       await expect(page.getByText("3개 파일을 업로드했습니다.")).toBeVisible();
 
       // 하위 폴더 안에도 파일이 있으면 재귀 합계와 직속 수가 갈린다 — 여기서는 안을 비워 둬도

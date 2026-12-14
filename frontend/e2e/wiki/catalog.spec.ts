@@ -52,6 +52,8 @@ test.describe("문서 카탈로그", () => {
       const fileChooserPromise = page.waitForEvent("filechooser");
       await page.getByRole("button", { name: "업로드", exact: true }).click();
       (await fileChooserPromise).setFiles(filePath);
+      // 고른 파일은 담기 창에 모이고, 업로드 버튼을 눌러야 올라간다.
+      await page.getByTestId("upload-staging-confirm").click();
       await expect(page.getByText(`${fileName}: 업로드를 완료했습니다.`)).toBeVisible();
 
       // 위키 켜기 — 드라이브 행의 "위키 설정"이 유일한 입구다(카탈로그 화면에서는 못 켠다).

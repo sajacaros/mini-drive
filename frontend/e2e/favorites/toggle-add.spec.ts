@@ -26,6 +26,8 @@ test.describe("즐겨찾기", () => {
       await page.getByRole("button", { name: "업로드", exact: true }).click();
       const fileChooser = await fileChooserPromise;
       await fileChooser.setFiles(filePath);
+      // 고른 파일은 담기 창에 모이고, 업로드 버튼을 눌러야 올라간다.
+      await page.getByTestId("upload-staging-confirm").click();
 
       // expect: 목록에 파일 행이 나타난다
       const row = page.getByRole("row", { name: namePattern });

@@ -35,6 +35,8 @@ test.describe("최근 이용 콘텐츠", () => {
       await page.getByRole("button", { name: "업로드", exact: true }).click();
       let fileChooser = await fileChooserPromise;
       await fileChooser.setFiles(filePathA);
+      // 고른 파일은 담기 창에 모이고, 업로드 버튼을 눌러야 올라간다.
+      await page.getByTestId("upload-staging-confirm").click();
       // expect: 둘 다 목록에 보인다
       await expect(page.getByRole("row", { name: namePatternA })).toBeVisible();
 
@@ -42,6 +44,8 @@ test.describe("최근 이용 콘텐츠", () => {
       await page.getByRole("button", { name: "업로드", exact: true }).click();
       fileChooser = await fileChooserPromise;
       await fileChooser.setFiles(filePathB);
+      // 고른 파일은 담기 창에 모이고, 업로드 버튼을 눌러야 올라간다.
+      await page.getByTestId("upload-staging-confirm").click();
       await expect(page.getByRole("row", { name: namePatternB })).toBeVisible();
 
       // 2. 먼저 A를 미리보기하고 닫은 뒤, 이어서 B를 미리보기하고 닫는다
